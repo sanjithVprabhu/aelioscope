@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aelio"
+dynamic = ["version"]
+description = "Aelio wire-level LLM instrumentation SDK (schema 0.2)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+  "opentelemetry-proto>=1.30,<2",
+  "protobuf>=5,<8",
+]
+
+[project.optional-dependencies]
+openai = ["openai>=3.24"]
+anthropic = ["anthropic>=1.11"]
+requests = ["requests>=2.31"]
+
+[tool.setuptools.dynamic]
+version = { attr = "aelio._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+aelio = ["py.typed", "_contract/*.json"]
+

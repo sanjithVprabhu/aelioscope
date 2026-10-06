@@ -1,0 +1,24 @@
+{
+  "name": "aelioscope-workspace",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/node"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build --workspace @aelio/sdk",
+    "build:sandbox": "node sandbox/agents/build.mjs",
+    "test:node": "npm test --workspace @aelio/sdk",
+    "typecheck": "npm run typecheck --workspace @aelio/sdk && tsc -p sandbox/agents/tsconfig.json"
+  },
+  "devDependencies": {
+    "@anthropic-ai/sdk": "0.131.0",
+    "@types/node": "22.20.5",
+    "esbuild": "0.28.2",
+    "openai": "7.28.0",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aelio sandbox chat</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1115; --panel:#161a21; --line:#262c36; --text:#d7dce4; --dim:#8a93a3; --accent:#6aa9ff; --user:#1f3350; --bot:#1c2028; --key:#9cdcfe; --str:#ce9178; --num:#b5cea8; --bool:#569cd6; --warn:#f0b35a; --err:#ff7a7a; --ok:#7bd88f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; gap:14px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 8px 0 0; }
+  header label { color:var(--dim); display:flex; gap:6px; align-items:center; }
+  select, button, input[type=text] { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 9px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  .meta { margin-left:auto; color:var(--dim); font-size:12px; }
+  main { flex:1; display:grid; grid-template-columns: minmax(320px, 38%) 1fr; min-height:0; }
+  #chat { display:flex; flex-direction:column; border-right:1px solid var(--line); min-height:0; }
+  #log { flex:1; overflow:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .msg { padding:9px 12px; border-radius:10px; max-width:92%; white-space:pre-wrap; word-break:break-word; }
+  .user { background:var(--user); align-self:flex-end; }
+  .bot { background:var(--bot); border:1px solid var(--line); align-self:flex-start; cursor:pointer; }
+  .bot.selected { border-color:var(--accent); }
+  .bot .sub { color:var(--dim); font-size:12px; margin-top:6px; }
+  .tool { color:var(--warn); font-size:12px; font-family:ui-monospace, monospace; }
+  .err { color:var(--err); }
+  form { display:flex; gap:8px; padding:12px; border-top:1px solid var(--line); }
+  form input { flex:1; }
+  .hint { color:var(--dim); font-size:12px; padding:0 14px 10px; }
+  #inspector { display:flex; flex-direction:column; min-height:0; }
+  .tabs { display:flex; gap:4px; padding:8px 10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .tab { padding:7px 12px; border:1px solid transparent; border-bottom:none; border-radius:6px 6px 0 0; cursor:pointer; color:var(--dim); }
+  .tab.active { color:var(--text); border-color:var(--line); background:var(--panel); }
+  .tab .n { font-size:11px; color:var(--dim); margin-left:4px; }
+  .toolbar { display:flex; gap:8px; padding:8px 12px; align-items:center; border-bottom:1px solid var(--line); }
+  .toolbar .title { color:var(--dim); font-size:12px; margin-right:auto; }
+  #view { flex:1; overflow:auto; padding:10px 14px 40px; font:12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .empty { color:var(--dim); font-family:system-ui; padding:20px; }
+  .card { border:1px solid var(--line); border-radius:8px; margin:0 0 12px; background:var(--panel); }
+  .card > .head { padding:7px 10px; border-bottom:1px solid var(--line); display:flex; gap:10px; align-items:center; font-family:system-ui; font-size:13px; }
+  .card > .head .badge { font-size:11px; padding:1px 7px; border-radius:10px; background:#222a36; color:var(--dim); }
+  .card > .body { padding:8px 10px; overflow:auto; }
+  .card.flash { outline:2px solid var(--accent); }
+  details { margin-left:14px; } details > summary { cursor:pointer; margin-left:-14px; list-style:none; }
+  details > summary::before { content:'▸ '; color:var(--dim); } details[open] > summary::before { content:'▾ '; }
+  .k { color:var(--key); } .s { color:var(--str); } .num { color:var(--num); } .b { color:var(--bool); } .nul { color:var(--dim); }
+  .row { margin-left:14px; }
+  a.hash { color:var(--accent); text-decoration:underline dotted; cursor:pointer; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); }
+  pre.raw { margin:0; white-space:pre-wrap; word-break:break-all; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aelio sandbox chat</h1>
+  <label>API <select id="api"><option value="chat">OpenAI Chat Completions</option><option value="responses">OpenAI Responses</option><option value="anthropic">Anthropic Messages</option></select></label>
+  <label><input type="checkbox" id="tools" checked> weather tool</label>
+  <label><input type="checkbox" id="stream"> stream</label>
+  <label><input type="checkbox" id="capture" checked> capture content</label>
+  <button id="reset" title="Clear conversation, collector and SDK state">Reset</button>
+  <span class="meta" id="meta"></span>
+</header>
+<main>
+  <section id="chat">
+    <div id="log"><div class="empty">Send a message. With the weather tool on, the mock asks for <code>get_weather</code> (Chennai, Pune), the app runs it and sends results back. With it off, the mock echoes your text — try including an email or card number to see redaction in the exported content.</div></div>
+    <div class="hint">Click any reply to inspect that turn. Conversation history is kept per API.</div>
+    <form id="form"><input type="text" id="text" placeholder="What is the weather in Chennai and Pune?" autocomplete="off"><button>Send</button></form>
+  </section>
+  <section id="inspector">
+    <div class="tabs" id="tabs"></div>
+    <div class="toolbar"><span class="title" id="vtitle"></span>
+      <button id="expand">Expand all</button><button id="collapse">Collapse</button>
+      <button id="rawbtn">Raw JSON</button><button id="copy">Copy</button></div>
+    <div id="view"><div class="empty">No turn selected.</div></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const TABS = [
+  ['otlp', 'OTLP export (standard)', (t) => t.otlp || []],
+  ['spans', 'Spans (decoded)', (t) => t.spans],
+  ['contents', 'Content records', (t) => t.contents],
+  ['wire', 'Provider wire', (t) => t.wire],
+  ['turn', 'Turn summary', (t) => summary(t)],
+  ['stats', 'SDK stats', (t) => ({ flush: t.flush, sdk_stats: t.sdk_stats })],
+];
+let turns = [], current = null, tab = 'otlp', raw = false;
+
+function summary(t) {
+  return { index: t.index, api: t.api, stream: t.stream, tools: t.tools, capture_content: t.capture_content, user: t.user, answer: t.answer,
+    error: t.error, elapsed_ms: t.elapsed_ms, tool_steps: t.tool_steps, collector_check: t.collector };
+}
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+function leaf(v) {
+  if (v === null) return '<span class="nul">null</span>';
+  if (typeof v === 'string') {
+    if (/^c_[0-9a-f]{32}$/.test(v)) return `<a class="hash" data-hash="${v}">"${v}"</a>`;
+    return `<span class="s">"${esc(v)}"</span>`;
+  }
+  if (typeof v === 'number') return `<span class="num">${v}</span>`;
+  if (typeof v === 'boolean') return `<span class="b">${v}</span>`;
+  return esc(String(v));
+}
+
+let openDepth = 2;
+function tree(v, key, depth) {
+  const label = key === undefined ? '' : `<span class="k">${esc(key)}</span>: `;
+  if (v === null || typeof v !== 'object') return `<div class="row">${label}${leaf(v)}</div>`;
+  const isArr = Array.isArray(v);
+  const entries = isArr ? v.map((x, i) => [i, x]) : Object.entries(v);
+  if (!entries.length) return `<div class="row">${label}${isArr ? '[]' : '{}'}</div>`;
+  const open = depth < openDepth ? ' open' : '';
+  const sum = `${label}<span class="nul">${isArr ? `[${entries.length}]` : `{${entries.length}}`}</span>`;
+  return `<details${open}><summary>${sum}</summary>${entries.map(([k, x]) => tree(x, k, depth + 1)).join('')}</details>`;
+}
+
+function card(title, badges, obj, id) {
+  const b = badges.filter(Boolean).map((x) => `<span class="badge">${esc(x)}</span>`).join('');
+  const body = raw ? `<pre class="raw">${esc(JSON.stringify(obj, null, 2))}</pre>` : tree(obj, undefined, 0);
+  return `<div class="card"${id ? ` id="${id}"` : ''}><div class="head"><b>${esc(title)}</b>${b}</div><div class="body">${body}</div></div>`;
+}
+
+function render() {
+  $('tabs').innerHTML = TABS.map(([id, name, get]) => {
+    const d = current ? get(current) : null;
+    const n = Array.isArray(d) ? `<span class="n">${d.length}</span>` : '';
+    return `<div class="tab${id === tab ? ' active' : ''}" data-tab="${id}">${name}${n}</div>`;
+  }).join('');
+  $('rawbtn').textContent = raw ? 'Tree view' : 'Raw JSON';
+  if (!current) { $('view').innerHTML = '<div class="empty">No turn selected.</div>'; $('vtitle').textContent = ''; return; }
+  $('vtitle').textContent = `Turn ${current.index} · ${current.api}${current.stream ? ' · stream' : ''}${current.tools ? ' · tools' : ''}${current.capture_content ? '' : ' · hashes only'}`;
+  const data = TABS.find((t) => t[0] === tab)[2](current);
+  let html = '';
+  openDepth = tab === 'otlp' ? 7 : 2;
+  if (tab === 'otlp') {
+    const note = '<div class="hint">Each card is one OTLP/HTTP export the SDK sent to the collector, decoded from protobuf into the standard OTLP/JSON encoding (camelCase fields, hex trace/span IDs, integer enums, 64-bit integers as strings). Traces carry spans; logs carry the content records referenced by <code>c_…</code> hashes.</div>';
+    html = note + (data.length ? data.map((x) => card(`${x.request_line.split(' ').slice(0, 2).join(' ')}`, [`#${x.seq}`, `${x.items} ${x.signal === 'traces' ? 'spans' : 'log records'}`, x.headers['Content-Encoding'] && `${x.headers['Content-Encoding']} ${x.wire_bytes} B`, `protobuf ${x.protobuf_bytes} B`, x.rejected_by_validation ? `${x.rejected_by_validation} rejected` : 'accepted'],
+      { request_line: x.request_line, headers: x.headers, body: x.request, response: x.response })).join('')
+      : '<div class="empty">No OTLP exports this turn.</div>');
+  } else if (tab === 'spans') {
+    html = data.length ? data.map((s) => card(s.name, [s.attributes?.['aelio.span.kind'], s.attributes?.['aelio.case.source'] && `case: ${s.attributes['aelio.case.source']}`, s.status !== 'UNSET' && s.status], s)).join('')
+      : '<div class="empty">No spans received for this turn.</div>';
+  } else if (tab === 'contents') {
+    const short = (d) => d.startsWith('delivered this') ? 'new this turn' : d.startsWith('delivered in') ? 'sent earlier (dedup)' : d.split(':')[0];
+    html = data.length ? data.map((c) => card(c.hash, [c.kind, c.redacted && 'redacted', short(c.delivery)], c, `h-${c.hash}`)).join('')
+      : `<div class="empty">${current.capture_content ? 'No content records referenced.' : 'Content capture is off: spans carry hashes only and no content records are exported.'}</div>`;
+  } else if (tab === 'wire') {
+    html = data.length ? data.map((w, i) => card(`${w.request.method} ${new URL(w.request.url).pathname}`, [`#${i + 1}`, w.response && `HTTP ${w.response.status}`, w.response && `${w.response.elapsed_ms} ms`], w)).join('')
+      : '<div class="empty">No provider requests.</div>';
+  } else {
+    html = card(TABS.find((t) => t[0] === tab)[1], [], data);
+  }
+  $('view').innerHTML = html;
+}
+
+function select(t) {
+  current = t;
+  document.querySelectorAll('.bot').forEach((el) => el.classList.toggle('selected', Number(el.dataset.turn) === t.index));
+  render();
+}
+
+function addMsg(cls, html, turn) {
+  const log = $('log');
+  if (log.querySelector('.empty')) log.innerHTML = '';
+  const d = document.createElement('div');
+  d.className = `msg ${cls}`;
+  d.innerHTML = html;
+  if (turn) { d.dataset.turn = turn.index; d.onclick = () => select(turn); }
+  log.appendChild(d);
+  log.scrollTop = log.scrollHeight;
+  return d;
+}
+
+$('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  if (!text) return;
+  $('text').value = '';
+  addMsg('user', esc(text));
+  const pending = addMsg('bot', '<span class="nul">…</span>');
+  try {
+    const t = await api('/api/send', { text, api: $('api').value, stream: $('stream').checked, tools: $('tools').checked });
+    turns.push(t);
+    const steps = t.tool_steps.map((s) => `<div class="tool">↳ ${esc(s.tool)}(${esc(JSON.stringify(s.arguments))}) → ${esc(JSON.stringify(s.result))}</div>`).join('');
+    const ok = !t.collector.validation_errors?.length && !t.collector.hash_conflicts?.length && t.flush.completed;
+    const fresh = t.contents.filter((c) => c.delivery?.startsWith('delivered this')).length;
+    const sub = `<div class="sub">${t.spans.length} spans · ${t.contents.length} content refs (${fresh} new) · ${t.wire.length} provider calls · ${t.elapsed_ms} ms · <span class="${ok ? 'ok' : 'warn'}">${ok ? 'collector: valid' : 'collector: check issues'}</span></div>`;
+    pending.innerHTML = `${steps}${t.error ? `<div class="err">${esc(t.error)}</div>` : esc(t.answer)}${sub}`;
+    pending.dataset.turn = t.index;
+    pending.onclick = () => select(t);
+    select(t);
+  } catch (err) {
+    pending.innerHTML = `<span class="err">${esc(err.message)}</span>`;
+  }
+};
+
+$('tabs').onclick = (e) => { const t = e.target.closest('.tab'); if (t) { tab = t.dataset.tab; render(); } };
+$('view').onclick = (e) => {
+  const a = e.target.closest('a.hash');
+  if (!a) return;
+  tab = 'contents'; render();
+  const el = document.getElementById(`h-${a.dataset.hash}`);
+  if (el) { el.scrollIntoView({ block: 'start' }); el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1200); }
+};
+$('rawbtn').onclick = () => { raw = !raw; render(); };
+$('expand').onclick = () => $('view').querySelectorAll('details').forEach((d) => (d.open = true));
+$('collapse').onclick = () => $('view').querySelectorAll('details').forEach((d) => (d.open = false));
+$('copy').onclick = async () => {
+  if (!current) return;
+  await navigator.clipboard.writeText(JSON.stringify(TABS.find((t) => t[0] === tab)[2](current), null, 2));
+  $('copy').textContent = 'Copied'; setTimeout(() => ($('copy').textContent = 'Copy'), 1000);
+};
+$('reset').onclick = async () => {
+  await api('/api/reset', {});
+  turns = []; current = null;
+  $('log').innerHTML = '<div class="empty">Conversation, collector and SDK state cleared.</div>';
+  render(); meta();
+};
+$('capture').onchange = async () => { await api('/api/config', { capture_content: $('capture').checked }); meta(); };
+
+async function meta() {
+  const s = await api('/api/state');
+  $('capture').checked = s.capture_content;
+  $('meta').textContent = `aelio ${s.sdk_version} · collector ${s.collector} · mock ${s.mock}`;
+}
+meta(); render();
+</script>
+</body>
+</html>

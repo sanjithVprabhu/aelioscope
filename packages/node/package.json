@@ -1,0 +1,37 @@
+{
+  "name": "@aelio/sdk",
+  "version": "0.2.0-dev.0",
+  "description": "Aelio wire-level LLM instrumentation SDK for Node.js (schema 0.2)",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/index.mjs",
+    "dist/index.cjs",
+    "dist/worker.cjs",
+    "dist/types",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "node bench/benchmark.mjs",
+    "bench:retained": "node --expose-gc bench/retained.mjs",
+    "pretest": "node build.mjs && node ../../sandbox/agents/build.mjs",
+    "test": "node --test --test-concurrency=1 --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./test/ac-reporter.mjs --test-reporter-destination=stderr 'test/*.test.mjs'"
+  }
+}

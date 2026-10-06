@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.13"]
+        node: ["22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Install
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements-dev.lock
+          .venv/bin/python -m pip install --no-deps -e packages/python -e sandbox
+          npm ci
+      - name: Contract gate
+        run: .venv/bin/python scripts/check_contract.py
+      - name: Build and typecheck
+        run: |
+          npm run build
+          npm run build:sandbox
+          npm run typecheck
+      - name: Python tests
+        run: .venv/bin/python -m pytest -q
+      - name: Node tests
+        run: npm run test:node
+      - name: Scenario matrix (strict verify + parity)
+        run: scripts/run_matrix.sh
+      - name: Packaging smoke
+        run: scripts/smoke_python_wheel.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: artifacts-py${{ matrix.python }}-node${{ matrix.node }}
+          path: artifacts/

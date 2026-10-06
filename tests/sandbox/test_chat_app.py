@@ -1,0 +1,96 @@
+"""Interactive sandbox chat: each turn returns the provider wire, exported spans and content records."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+import aelio
+from aelio_sandbox.chat import App, make_handler
+
+
+@pytest.fixture(scope="module")
+def server():
+    app = App()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield app, f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    aelio.shutdown(timeout_s=5.0)
+
+
+def post(url: str, body: dict, origin: str | None = None) -> dict:
+    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", **({"Origin": origin} if origin else {})})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "anthropic"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_tool_turn_exposes_wire_spans_and_contents(server, api, stream):
+    _, url = server
+    post(url + "/api/reset", {})
+    t = post(url + "/api/send", {"api": api, "stream": stream, "tools": True, "text": "weather in Chennai and Pune?"})
+    assert t["error"] is None and t["answer"] == "Chennai: 31 C, sunny. Pune: 26 C, cloudy."
+    assert [s["attributes"]["aelio.span.kind"] for s in t["spans"]] == ["llm", "tool", "tool", "llm"]
+    assert len(t["wire"]) == 2 and all(w["response"]["status"] == 200 and w["response"]["body"] for w in t["wire"])
+    assert all(c["delivery"] == "delivered this turn" and c["body_parsed"] for c in t["contents"])
+    assert t["flush"]["completed"] and not t["collector"]["validation_errors"] and not t["collector"]["missing_content"]
+    for w in t["wire"]:
+        sent = {k.lower(): v for k, v in w["request"]["headers"].items()}
+        assert "sandbox-provider-key" not in json.dumps(w)
+        assert sent.get("authorization", sent.get("x-api-key")) == "[redacted]"
+
+
+def test_redaction_visible_wire_vs_export_and_hashes_only(server):
+    app, url = server
+    post(url + "/api/reset", {})
+    t = post(url + "/api/send", {"api": "chat", "tools": False, "text": "mail alice@example.com"})
+    assert t["wire"][0]["response"]["body"]["choices"][0]["message"]["content"] == "Echo: mail alice@example.com"
+    bodies = json.dumps([c["body_parsed"] for c in t["contents"]])
+    assert "alice@example.com" not in bodies and "[EMAIL]" in bodies
+    again = post(url + "/api/send", {"api": "chat", "tools": False, "text": "second"})
+    system = [c for c in again["contents"] if c["body_parsed"].get("role") == "system"]
+    assert system and system[0]["delivery"].startswith("delivered in an earlier turn")
+    post(url + "/api/reset", {})
+    post(url + "/api/config", {"capture_content": False})
+    try:
+        h = post(url + "/api/send", {"api": "anthropic", "tools": False, "text": "hashes only"})
+        assert h["spans"] and h["contents"] and all(c["delivery"].startswith("suppressed") for c in h["contents"])
+    finally:
+        post(url + "/api/config", {"capture_content": True})
+
+
+def test_turn_exposes_standard_otlp_json_exports(server):
+    _, url = server
+    post(url + "/api/reset", {})
+    t = post(url + "/api/send", {"api": "chat", "tools": True, "text": "weather in Chennai and Pune?"})
+    traces = [x for x in t["otlp"] if x["request_line"] == "POST /v1/traces HTTP/1.1"]
+    logs = [x for x in t["otlp"] if x["request_line"] == "POST /v1/logs HTTP/1.1"]
+    assert traces and logs and all(x["rejected_by_validation"] == 0 for x in t["otlp"])
+    assert all(x["headers"]["Content-Type"] == "application/x-protobuf" and x["headers"]["Authorization"] == "Bearer [redacted]" for x in t["otlp"])
+    assert "sandbox-aelio-key" not in json.dumps(t["otlp"])
+    spans = [sp for x in traces for rs in x["request"]["resourceSpans"] for ss in rs["scopeSpans"] for sp in ss["spans"]]
+    assert {sp["spanId"] for sp in spans} == {s["span_id"] for s in t["spans"]}
+    sp = spans[0]
+    assert len(sp["traceId"]) == 32 and len(sp["spanId"]) == 16 and int(sp["traceId"], 16) >= 0
+    assert isinstance(sp["kind"], int) and isinstance(sp["startTimeUnixNano"], str)
+    assert all(set(a) == {"key", "value"} for a in sp["attributes"])
+    records = [lr for x in logs for rl in x["request"]["resourceLogs"] for sl in rl["scopeLogs"] for lr in sl["logRecords"]]
+    hashes = {a["value"]["stringValue"] for lr in records for a in lr["attributes"] if a["key"] == "aelio.content.hash"}
+    assert hashes == {c["hash"] for c in t["contents"]}
+    again = post(url + "/api/send", {"api": "chat", "tools": False, "text": "next"})
+    assert {x["seq"] for x in again["otlp"]}.isdisjoint({x["seq"] for x in t["otlp"]})
+
+
+def test_rejects_foreign_origin(server):
+    _, url = server
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(url + "/api/reset", {}, origin="http://evil.example")
+    assert e.value.code == 403

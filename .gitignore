@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+node_modules/
+packages/node/dist/
+sandbox/agents/dist/
+artifacts/
+*.tgz
+*.whl
+*.cpuprofile
+.pytest_cache/

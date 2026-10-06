@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aelio-sandbox"
+version = "0.2.0.dev0"
+description = "Local deterministic provider mock, validating OTLP collector and scenario runner for Aelio SDKs"
+requires-python = ">=3.11"
+dependencies = [
+  "opentelemetry-proto>=1.30,<2",
+  "protobuf>=5,<8",
+  "rfc8785>=0.1.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aelio_sandbox*"]
+
+[tool.setuptools.package-data]
+aelio_sandbox = ["chat_ui.html"]
