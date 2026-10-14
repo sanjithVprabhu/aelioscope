@@ -94,3 +94,16 @@ def test_rejects_foreign_origin(server):
     with pytest.raises(urllib.error.HTTPError) as e:
         post(url + "/api/reset", {}, origin="http://evil.example")
     assert e.value.code == 403
+
+
+def test_collector_dashboard_served_and_guarded(server):
+    app, _ = server
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(app.collector.url + "/dashboard", timeout=10) as r:
+        assert r.status == 200 and r.headers["Content-Type"].startswith("text/html")
+        assert b"/debug/records" in r.read()
+    for path, method in (("/debug/summary", "GET"), ("/debug/reset", "POST")):
+        req = urllib.request.Request(app.collector.url + path, b"{}" if method == "POST" else None, {"Origin": "http://evil.example"}, method=method)
+        with pytest.raises(urllib.error.HTTPError) as e:
+            opener.open(req, timeout=10)
+        assert e.value.code == 403

@@ -458,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
     server.daemon_threads = True
     url = f"http://127.0.0.1:{server.server_address[1]}"
     print(json.dumps({"ready": True, "url": url, "collector": app.collector.url, "mock": app.mock.base_url}), flush=True)
-    print(f"Open {url} in a browser (Ctrl+C to stop).", file=sys.stderr, flush=True)
+    print(f"Open {url} in a browser (Ctrl+C to stop). Collector dashboard: {app.collector.url}/dashboard", file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

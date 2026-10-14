@@ -1,6 +1,8 @@
 """Validating OTLP/HTTP protobuf receiver for the local sandbox.
 
     python -m aelio_sandbox.collector --host 127.0.0.1 --port 4318
+
+Open /dashboard on the same address to browse everything received.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +32,7 @@ MAX_COMPRESSED = 8 << 20
 MAX_DECOMPRESSED = 16 << 20
 SCHEMA_VERSIONS = ["0.2"]
 OTLP_ID_FIELDS = ("traceId", "spanId", "parentSpanId")
+DASHBOARD = Path(__file__).with_name("dashboard.html")
 
 
 def otlp_json(msg: Any) -> dict[str, Any]:
@@ -281,7 +285,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, sort_keys=True).encode("utf-8"))
 
     def _loopback(self) -> bool:
-        return self.client_address[0] in ("127.0.0.1", "::1")
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return False
+        origin = self.headers.get("Origin")  # the dashboard is browser-facing; refuse cross-site pages
+        return origin is None or urlsplit(origin).hostname in ("127.0.0.1", "localhost")
 
     def _read_body(self) -> bytes | None:
         n = int(self.headers.get("Content-Length") or 0)
@@ -314,6 +321,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "schema_versions": SCHEMA_VERSIONS, "epoch": self.store.epoch})
         if not self._loopback():
             return self._send(403)
+        if url.path in ("/", "/dashboard"):
+            return self._send(200, DASHBOARD.read_bytes(), "text/html; charset=utf-8")
         if url.path == "/debug/summary":
             return self._json(200, self.store.reconcile(q.get("service")))
         if url.path == "/debug/records":
@@ -447,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     c = Collector(args.host, args.port)
     print(json.dumps({"ready": True, "url": c.url, "port": c.server.server_address[1], "schema_versions": SCHEMA_VERSIONS}), flush=True)
+    print(f"Dashboard: {c.url}/dashboard", file=sys.stderr, flush=True)
     try:
         c.server.serve_forever()
     except KeyboardInterrupt:

@@ -18,4 +18,4 @@ where = ["."]
 include = ["aelio_sandbox*"]
 
 [tool.setuptools.package-data]
-aelio_sandbox = ["chat_ui.html"]
+aelio_sandbox = ["chat_ui.html", "dashboard.html"]

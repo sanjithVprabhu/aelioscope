@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Aelio collector</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1115; --panel:#161a21; --line:#262c36; --text:#d7dce4; --dim:#8a93a3; --accent:#6aa9ff; --key:#9cdcfe; --str:#ce9178; --num:#b5cea8; --bool:#569cd6; --warn:#f0b35a; --err:#ff7a7a; --ok:#7bd88f; --sel:#1b2636; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; gap:12px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--panel); flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0 8px 0 0; }
+  header label { color:var(--dim); display:flex; gap:6px; align-items:center; }
+  select, button, input[type=text] { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 9px; font:inherit; }
+  input[type=text] { min-width:220px; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button.danger:hover { border-color:var(--err); color:var(--err); }
+  .meta { margin-left:auto; color:var(--dim); font-size:12px; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fill, minmax(140px, 1fr)); gap:8px; padding:10px 14px; border-bottom:1px solid var(--line); }
+  .kpi { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:8px 10px; }
+  .kpi .v { font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .kpi .l { color:var(--dim); font-size:12px; }
+  .kpi.bad { border-color:var(--err); } .kpi.bad .v { color:var(--err); }
+  .kpi.good .v { color:var(--ok); }
+  main { flex:1; display:grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); min-height:0; }
+  #list { display:flex; flex-direction:column; border-right:1px solid var(--line); min-height:0; }
+  #detail { display:flex; flex-direction:column; min-height:0; }
+  .tabs { display:flex; gap:4px; padding:8px 10px 0; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .tab { padding:7px 12px; border:1px solid transparent; border-bottom:none; border-radius:6px 6px 0 0; cursor:pointer; color:var(--dim); }
+  .tab.active { color:var(--text); border-color:var(--line); background:var(--panel); }
+  .tab .n { font-size:11px; color:var(--dim); margin-left:4px; }
+  .tab .n.bad { color:var(--err); }
+  .scroll { flex:1; overflow:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { position:sticky; top:0; background:var(--panel); text-align:left; font-weight:500; color:var(--dim); padding:7px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  td { padding:6px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.click { cursor:pointer; } tr.click:hover td { background:#131821; }
+  tr.selected td { background:var(--sel); }
+  tr.child td:first-child { padding-left:26px; }
+  .mono { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .dim { color:var(--dim); }
+  .badge { display:inline-block; font-size:11px; padding:1px 7px; border-radius:10px; background:#222a36; color:var(--dim); white-space:nowrap; }
+  .badge.llm { color:var(--accent); } .badge.tool { color:var(--warn); }
+  .badge.err { color:var(--err); } .badge.ok { color:var(--ok); } .badge.warn { color:var(--warn); }
+  .trunc { max-width:360px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .empty { color:var(--dim); padding:24px; }
+  #dview { flex:1; overflow:auto; padding:12px 14px 40px; }
+  .dhead { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .dhead h2 { font-size:14px; margin:0; }
+  .section { margin:14px 0 6px; color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .msg { border:1px solid var(--line); border-radius:8px; background:var(--panel); margin:0 0 8px; }
+  .msg .mh { display:flex; gap:8px; align-items:center; padding:5px 10px; border-bottom:1px solid var(--line); font-size:12px; }
+  .msg .mb { padding:8px 10px; white-space:pre-wrap; word-break:break-word; font-size:13px; }
+  .msg .part + .part { margin-top:6px; padding-top:6px; border-top:1px dashed var(--line); }
+  .call { font-family:ui-monospace, monospace; font-size:12px; color:var(--warn); }
+  .missing { color:var(--err); font-size:12px; }
+  .kv { display:grid; grid-template-columns:max-content 1fr; gap:3px 12px; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  .kv .k { color:var(--key); } .kv .v { word-break:break-all; }
+  .s { color:var(--str); } .jn { color:var(--num); } .b { color:var(--bool); } .nul { color:var(--dim); }
+  pre.json { margin:0; white-space:pre-wrap; word-break:break-all; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  a.link { color:var(--accent); cursor:pointer; text-decoration:underline dotted; }
+  .issue { border:1px solid var(--err); border-radius:8px; padding:8px 10px; margin:0 0 8px; background:#1d1416; }
+  .note { color:var(--dim); font-size:12px; padding:8px 14px; border-top:1px solid var(--line); }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } #list { border-right:none; border-bottom:1px solid var(--line); min-height:50vh; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Aelio collector</h1>
+  <label>Service <select id="service"><option value="">All services</option></select></label>
+  <input type="text" id="q" placeholder="Filter: model, tool, case, session, text…" autocomplete="off">
+  <label><input type="checkbox" id="auto" checked> auto-refresh</label>
+  <button id="refresh">Refresh</button>
+  <button id="reset" class="danger" title="Clear everything this collector has received">Clear collector</button>
+  <span class="meta" id="meta"></span>
+</header>
+<section class="kpis" id="kpis"></section>
+<main>
+  <section id="list">
+    <div class="tabs" id="tabs"></div>
+    <div class="scroll" id="lview"></div>
+    <div class="note">Data lives in this collector's memory only. It is cleared when the process stops or the collector is cleared.</div>
+  </section>
+  <section id="detail">
+    <div id="dview"><div class="empty">Select a row to see its details.</div></div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const S = { summary: null, spans: [], contents: {}, tab: 'cases', sel: null, openCases: new Set(), epoch: null };
+
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const A = (s, k) => s.attributes[k];
+const fmtTime = (ns) => ns ? new Date(Number(ns) / 1e6).toLocaleTimeString([], { hour12: false }) + '.' + String(Math.floor(Number(ns) / 1e6) % 1000).padStart(3, '0') : '';
+const fmtMs = (ms) => ms == null ? '' : ms < 1000 ? ms.toFixed(1) + ' ms' : (ms / 1000).toFixed(2) + ' s';
+const durMs = (s) => (Number(s.end_ns) - Number(s.start_ns)) / 1e6;
+const short = (h, n = 10) => h ? String(h).slice(0, n) : '';
+const fmtNum = (n) => n == null ? '' : Number(n).toLocaleString();
+
+async function getJSON(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return r.json();
+}
+
+async function load() {
+  const svc = $('service').value;
+  const q = svc ? `&service=${encodeURIComponent(svc)}` : '';
+  try {
+    const [summary, spans, contents, all] = await Promise.all([
+      getJSON(`/debug/summary?${q.slice(1)}`),
+      getJSON(`/debug/records?kind=spans&limit=100000${q}`),
+      getJSON(`/debug/records?kind=contents&limit=100000`),
+      svc ? getJSON(`/debug/records?kind=spans&limit=100000`) : null,
+    ]);
+    if (S.epoch !== null && summary.epoch !== S.epoch) { S.sel = null; S.openCases.clear(); }
+    S.epoch = summary.epoch;
+    S.summary = summary;
+    S.spans = spans.items;
+    S.contents = Object.fromEntries(contents.items.map((c) => [c.hash, c]));
+    updateServices((all || spans).items);
+    $('meta').textContent = `epoch ${summary.epoch} · updated ${new Date().toLocaleTimeString([], { hour12: false })}`;
+    render();
+  } catch (e) {
+    $('meta').innerHTML = `<span style="color:var(--err)">${esc(e.message)}</span>`;
+  }
+}
+
+function updateServices(spans) {
+  const sel = $('service'), cur = sel.value;
+  const names = [...new Set(spans.map((s) => s.resource['service.name']).filter(Boolean))].sort();
+  const have = [...sel.options].slice(1).map((o) => o.value);
+  if (names.join('\n') === have.join('\n')) return;
+  sel.innerHTML = '<option value="">All services</option>' + names.map((n) => `<option>${esc(n)}</option>`).join('');
+  sel.value = names.includes(cur) ? cur : '';
+}
+
+// ---- derived views -----------------------------------------------------------
+function issues(sm) {
+  const out = [];
+  for (const v of sm.validation_errors) out.push({ title: `Validation error (${v.signal})`, id: v.id, detail: v.errors.join('; ') });
+  for (const h of sm.missing_content) out.push({ title: 'Content referenced but not received', id: h, detail: 'A span points at this hash, but no content record arrived.' });
+  for (const l of sm.link_errors) out.push({ title: 'Tool link error', id: l.span_id, detail: l.error, span: l.span_id });
+  for (const c of sm.hash_conflicts) out.push({ title: 'Hash conflict', id: c.hash, detail: 'Two different bodies arrived with the same content hash.' });
+  for (const c of sm.span_conflicts) out.push({ title: 'Span conflict', id: c.span_id, detail: 'The same span ID arrived twice with different data.', span: c.span_id });
+  if (sm.auth_failures) out.push({ title: 'Authentication failures', id: '', detail: `${sm.auth_failures} export request(s) were rejected with 401.` });
+  return out;
+}
+
+function cases(spans) {
+  const by = new Map();
+  for (const s of spans) {
+    if (!by.has(s.trace_id)) by.set(s.trace_id, []);
+    by.get(s.trace_id).push(s);
+  }
+  return [...by.entries()].map(([id, ss]) => {
+    const llm = ss.filter((s) => A(s, 'aelio.span.kind') === 'llm');
+    const start = Math.min(...ss.map((s) => Number(s.start_ns)));
+    const end = Math.max(...ss.map((s) => Number(s.end_ns)));
+    const sum = (k) => llm.reduce((t, s) => t + (Number(A(s, k)) || 0), 0);
+    const first = ss.find((s) => A(s, 'aelio.session.id') || A(s, 'aelio.case.key')) || ss[0];
+    return {
+      id, spans: ss, start, durMs: (end - start) / 1e6,
+      llm: llm.length, tools: ss.length - llm.length,
+      models: [...new Set(llm.map((s) => A(s, 'aelio.llm.request.model')).filter(Boolean))],
+      service: ss[0].resource['service.name'],
+      session: A(first, 'aelio.session.id'), caseKey: A(first, 'aelio.case.key'),
+      tin: sum('aelio.usage.input_tokens'), tout: sum('aelio.usage.output_tokens'),
+      partial: ss.some((s) => A(s, 'aelio.capture.partial')),
+      error: ss.some((s) => s.status === 'ERROR' || (A(s, 'http.response.status_code') ?? 200) >= 400),
+    };
+  }).sort((a, b) => b.start - a.start);
+}
+
+function spanText(s) {
+  const a = s.attributes, parts = [s.name, s.trace_id, s.span_id, s.resource['service.name']];
+  for (const k of ['aelio.llm.request.model', 'aelio.llm.api', 'aelio.tool.name', 'aelio.session.id', 'aelio.case.key', 'aelio.prompt.id', 'aelio.llm.finish_reason']) parts.push(a[k]);
+  for (const k of ['aelio.llm.input.messages', 'aelio.llm.output.messages']) for (const h of a[k] || []) parts.push(S.contents[h]?.body);
+  for (const k of ['aelio.tool.call.message', 'aelio.tool.result.message']) if (a[k]) parts.push(S.contents[a[k]]?.body);
+  return parts.filter(Boolean).join('\n').toLowerCase();
+}
+
+const matches = (text) => { const q = $('q').value.trim().toLowerCase(); return !q || text.toLowerCase().includes(q); };
+
+// ---- rendering ---------------------------------------------------------------
+function render() {
+  const sm = S.summary; if (!sm) return;
+  const iss = issues(sm);
+  const llm = S.spans.filter((s) => A(s, 'aelio.span.kind') === 'llm');
+  const tok = (k) => llm.reduce((t, s) => t + (Number(A(s, k)) || 0), 0);
+  const reqs = Object.values(sm.requests).reduce((a, b) => a + b, 0);
+  const kpi = (v, l, cls = '') => `<div class="kpi ${cls}"><div class="v">${esc(v)}</div><div class="l">${esc(l)}</div></div>`;
+  $('kpis').innerHTML = [
+    kpi(fmtNum(sm.unique_cases), 'Cases'),
+    kpi(fmtNum(sm.unique_llm_spans), 'LLM spans'),
+    kpi(fmtNum(sm.unique_tool_spans), 'Tool spans'),
+    kpi(fmtNum(sm.unique_message_records), 'Message records'),
+    kpi(fmtNum(sm.unique_tool_def_records), 'Tool-def records'),
+    kpi(`${fmtNum(tok('aelio.usage.input_tokens'))} / ${fmtNum(tok('aelio.usage.output_tokens'))}`, 'Tokens in / out'),
+    kpi(fmtNum(reqs), 'OTLP requests'),
+    kpi(fmtNum(sm.duplicate_span_deliveries + sm.duplicate_content_deliveries), 'Duplicate deliveries'),
+    kpi(iss.length, 'Issues', iss.length ? 'bad' : 'good'),
+  ].join('');
+
+  const counts = { cases: sm.unique_cases, spans: S.spans.length, contents: Object.keys(S.contents).length, requests: reqs, issues: iss.length };
+  const TABS = [['cases', 'Cases'], ['spans', 'Spans'], ['contents', 'Content'], ['requests', 'OTLP requests'], ['issues', 'Issues']];
+  $('tabs').innerHTML = TABS.map(([id, label]) => `<div class="tab ${S.tab === id ? 'active' : ''}" data-tab="${id}">${label}<span class="n ${id === 'issues' && iss.length ? 'bad' : ''}">${counts[id]}</span></div>`).join('');
+
+  const v = $('lview');
+  const keep = v.scrollTop;
+  v.innerHTML = ({ cases: renderCases, spans: renderSpans, contents: renderContents, requests: renderRequests, issues: () => renderIssues(iss) })[S.tab]();
+  v.scrollTop = keep;
+  renderDetail();
+}
+
+const kindBadge = (s) => { const k = A(s, 'aelio.span.kind'); return `<span class="badge ${k}">${esc(k)}</span>`; };
+const spanLabel = (s) => A(s, 'aelio.span.kind') === 'tool'
+  ? `${esc(A(s, 'aelio.tool.name'))} <span class="dim mono">${esc(A(s, 'aelio.tool.call_id'))}</span>`
+  : `${esc(A(s, 'aelio.llm.request.model'))} <span class="dim">${esc(A(s, 'aelio.llm.api'))}</span>`;
+function spanFlags(s) {
+  const f = [];
+  const code = A(s, 'http.response.status_code');
+  if (code != null && code >= 400) f.push(`<span class="badge err">HTTP ${esc(code)}</span>`);
+  if (s.status === 'ERROR') f.push('<span class="badge err">error</span>');
+  if (A(s, 'aelio.capture.partial')) f.push(`<span class="badge warn">partial${A(s, 'aelio.capture.reason') ? ': ' + esc(A(s, 'aelio.capture.reason')) : ''}</span>`);
+  if (A(s, 'aelio.llm.request.stream')) f.push('<span class="badge">stream</span>');
+  const fr = A(s, 'aelio.llm.finish_reason'); if (fr) f.push(`<span class="badge">${esc(fr)}</span>`);
+  return f.join(' ');
+}
+function spanRow(s, cls = '') {
+  const sel = S.sel?.type === 'span' && S.sel.id === s.span_id ? 'selected' : '';
+  const toks = A(s, 'aelio.span.kind') === 'llm' ? `${fmtNum(A(s, 'aelio.usage.input_tokens'))} / ${fmtNum(A(s, 'aelio.usage.output_tokens'))}` : '';
+  return `<tr class="click ${cls} ${sel}" data-span="${esc(s.span_id)}"><td class="mono dim">${fmtTime(s.start_ns)}</td><td>${kindBadge(s)}</td><td>${spanLabel(s)}</td><td class="num">${fmtMs(durMs(s))}</td><td class="num">${toks}</td><td>${spanFlags(s)}</td></tr>`;
+}
+
+function renderCases() {
+  const cs = cases(S.spans).filter((c) => matches(c.spans.map(spanText).join('\n')));
+  if (!cs.length) return emptyMsg();
+  return `<table><thead><tr><th>Started</th><th>Case</th><th>Summary</th><th class="num">Duration</th><th class="num">Tokens in / out</th><th></th></tr></thead><tbody>${cs.map((c) => {
+    const open = S.openCases.has(c.id);
+    const sel = S.sel?.type === 'case' && S.sel.id === c.id ? 'selected' : '';
+    const flags = [c.error ? '<span class="badge err">error</span>' : '', c.partial ? '<span class="badge warn">partial</span>' : ''].join(' ');
+    const who = [c.session ? `session <span class="mono">${esc(c.session)}</span>` : '', c.caseKey ? `key <span class="mono">${esc(c.caseKey)}</span>` : ''].filter(Boolean).join(' · ');
+    const head = `<tr class="click ${sel}" data-case="${esc(c.id)}"><td class="mono dim">${open ? '▾' : '▸'} ${fmtTime(c.start)}</td><td class="mono">${esc(short(c.id, 12))}</td><td>${c.llm} LLM · ${c.tools} tool <span class="dim">· ${esc(c.models.join(', '))}${c.service ? ' · ' + esc(c.service) : ''}</span>${who ? `<div class="dim" style="font-size:12px">${who}</div>` : ''}</td><td class="num">${fmtMs(c.durMs)}</td><td class="num">${fmtNum(c.tin)} / ${fmtNum(c.tout)}</td><td>${flags}</td></tr>`;
+    return head + (open ? c.spans.map((s) => spanRow(s, 'child')).join('') : '');
+  }).join('')}</tbody></table>`;
+}
+
+function renderSpans() {
+  const ss = [...S.spans].reverse().filter((s) => matches(spanText(s)));
+  if (!ss.length) return emptyMsg();
+  return `<table><thead><tr><th>Started</th><th>Kind</th><th>Model / tool</th><th class="num">Duration</th><th class="num">Tokens in / out</th><th></th></tr></thead><tbody>${ss.map((s) => spanRow(s)).join('')}</tbody></table>`;
+}
+
+function preview(c) {
+  try {
+    const b = JSON.parse(c.body);
+    if (c.kind === 'tool_defs') return 'tools: ' + (b.tools || []).map((t) => t.name).join(', ');
+    return (b.parts || []).map((p) => p.type === 'text' ? p.text : p.type === 'tool_call' ? `→ ${p.name}(${p.args})` : p.type === 'tool_result' ? `← ${p.id}: ${(p.content || []).map((x) => x.text ?? '').join(' ')}` : `[${p.type}]`).join(' ');
+  } catch { return c.body; }
+}
+
+function renderContents() {
+  const svc = $('service').value;
+  const cs = Object.values(S.contents).filter((c) => (!svc || c.service === svc) && matches(`${c.hash}\n${c.body}`));
+  if (!cs.length) return emptyMsg();
+  return `<table><thead><tr><th>Hash</th><th>Kind</th><th>Role</th><th>Preview</th><th class="num">Bytes</th><th></th></tr></thead><tbody>${cs.map((c) => {
+    let role = ''; try { role = JSON.parse(c.body).role || ''; } catch {}
+    const sel = S.sel?.type === 'content' && S.sel.id === c.hash ? 'selected' : '';
+    return `<tr class="click ${sel}" data-content="${esc(c.hash)}"><td class="mono">${esc(short(c.hash, 14))}</td><td><span class="badge">${esc(c.kind)}</span></td><td>${esc(role)}</td><td class="trunc">${esc(preview(c))}</td><td class="num">${fmtNum(c.bytes)}</td><td>${c.redacted ? '<span class="badge warn">redacted</span>' : ''}</td></tr>`;
+  }).join('')}</tbody></table>`;
+}
+
+function renderRequests() {
+  const rows = Object.entries(S.summary.requests).sort();
+  if (!rows.length) return emptyMsg('No OTLP export requests received yet.');
+  return `<table><thead><tr><th>Signal</th><th>Response</th><th class="num">Requests</th></tr></thead><tbody>${rows.map(([k, n]) => {
+    const [sig, code] = k.split(':');
+    const cls = code === '200' ? 'ok' : code.startsWith('200') ? 'warn' : 'err';
+    return `<tr><td class="mono">POST /v1/${esc(sig)}</td><td><span class="badge ${cls}">${esc(code)}</span></td><td class="num">${fmtNum(n)}</td></tr>`;
+  }).join('')}</tbody></table><div class="note">Counts since the collector last started or was cleared. Spans and content records arrive in separate requests to /v1/traces and /v1/logs.</div>`;
+}
+
+function renderIssues(iss) {
+  if (!iss.length) return '<div class="empty" style="color:var(--ok)">No issues. Every received record passed validation, all referenced content arrived, and tool links resolve.</div>';
+  return `<div style="padding:12px 14px">${iss.map((i) => `<div class="issue"><b>${esc(i.title)}</b> ${i.span ? `<a class="link mono" data-span-link="${esc(i.span)}">${esc(i.id)}</a>` : `<span class="mono dim">${esc(i.id)}</span>`}<div class="dim" style="font-size:13px;margin-top:3px">${esc(i.detail)}</div></div>`).join('')}</div>`;
+}
+
+const emptyMsg = (m) => `<div class="empty">${esc(m || ($('q').value.trim() ? 'Nothing matches the filter.' : 'Nothing received yet. Point an instrumented agent at this collector and make a provider call.'))}</div>`;
+
+// ---- detail pane -------------------------------------------------------------
+function renderMessage(h, label) {
+  const c = S.contents[h];
+  if (!c) return `<div class="msg"><div class="mh"><span class="mono">${esc(short(h, 14))}</span>${label ? `<span class="dim">${esc(label)}</span>` : ''}</div><div class="mb missing">Content not received (content capture may be off, or the record is missing).</div></div>`;
+  let b; try { b = JSON.parse(c.body); } catch { b = null; }
+  const head = `<div class="mh"><span class="badge">${esc(b?.role || c.kind)}</span>${label ? `<span class="dim">${esc(label)}</span>` : ''}${c.redacted ? '<span class="badge warn">redacted</span>' : ''}<a class="link mono" style="margin-left:auto" data-content-link="${esc(h)}">${esc(short(h, 14))}</a></div>`;
+  if (!b) return `<div class="msg">${head}<div class="mb">${esc(c.body)}</div></div>`;
+  if (c.kind === 'tool_defs') return `<div class="msg">${head}<div class="mb"><pre class="json">${jsonHTML(b)}</pre></div></div>`;
+  const parts = (b.parts || []).map((p) => {
+    if (p.type === 'text') return `<div class="part">${esc(p.text)}</div>`;
+    if (p.type === 'tool_call') return `<div class="part call">→ ${esc(p.name)}(${esc(p.args)}) <span class="dim">${esc(p.id)}</span></div>`;
+    if (p.type === 'tool_result') return `<div class="part"><span class="call">← ${esc(p.id)}</span>\n${esc((p.content || []).map((x) => x.text ?? JSON.stringify(x)).join('\n'))}</div>`;
+    return `<div class="part"><pre class="json">${jsonHTML(p)}</pre></div>`;
+  }).join('');
+  return `<div class="msg">${head}<div class="mb">${parts || '<span class="dim">(no parts)</span>'}</div></div>`;
+}
+
+function jsonHTML(v, ind = '') {
+  if (v === null) return '<span class="nul">null</span>';
+  if (typeof v === 'string') return `<span class="s">${esc(JSON.stringify(v))}</span>`;
+  if (typeof v === 'number') return `<span class="jn">${v}</span>`;
+  if (typeof v === 'boolean') return `<span class="b">${v}</span>`;
+  const n = ind + '  ';
+  if (Array.isArray(v)) return v.length ? `[\n${v.map((x) => n + jsonHTML(x, n)).join(',\n')}\n${ind}]` : '[]';
+  const ks = Object.keys(v);
+  return ks.length ? `{\n${ks.map((k) => `${n}<span style="color:var(--key)">${esc(JSON.stringify(k))}</span>: ${jsonHTML(v[k], n)}`).join(',\n')}\n${ind}}` : '{}';
+}
+
+const kvHTML = (o) => `<div class="kv">${Object.keys(o).sort().map((k) => `<div class="k">${esc(k)}</div><div class="v">${jsonHTML(o[k])}</div>`).join('')}</div>`;
+
+function renderDetail() {
+  const d = $('dview'), sel = S.sel;
+  if (!sel) { d.innerHTML = '<div class="empty">Select a row to see its details.</div>'; return; }
+  if (sel.type === 'case') {
+    const c = cases(S.spans).find((x) => x.id === sel.id);
+    if (!c) { d.innerHTML = '<div class="empty">This case is no longer in the collector.</div>'; return; }
+    d.innerHTML = `<div class="dhead"><h2>Case</h2><span class="mono dim">${esc(c.id)}</span></div>
+      ${kvHTML({ service: c.service, 'session.id': c.session ?? null, 'case.key': c.caseKey ?? null, llm_spans: c.llm, tool_spans: c.tools, models: c.models, duration_ms: Number(c.durMs.toFixed(1)), input_tokens: c.tin, output_tokens: c.tout })}
+      <div class="section">Timeline</div>
+      <table><tbody>${c.spans.map((s) => spanRow(s)).join('')}</tbody></table>`;
+    return;
+  }
+  if (sel.type === 'span') {
+    const s = S.spans.find((x) => x.span_id === sel.id);
+    if (!s) { d.innerHTML = '<div class="empty">This span is not in the current view.</div>'; return; }
+    const a = s.attributes, kind = a['aelio.span.kind'];
+    let msgs = '';
+    if (kind === 'llm') {
+      const ins = a['aelio.llm.input.messages'] || [], outs = a['aelio.llm.output.messages'] || [];
+      msgs += `<div class="section">Input messages (${ins.length})</div>${ins.map((h) => renderMessage(h)).join('') || '<div class="dim">none</div>'}`;
+      msgs += `<div class="section">Output messages (${outs.length})</div>${outs.map((h) => renderMessage(h)).join('') || '<div class="dim">none</div>'}`;
+      if (a['aelio.llm.tool_defs']) msgs += `<div class="section">Tool definitions</div>${renderMessage(a['aelio.llm.tool_defs'])}`;
+    } else {
+      if (a['aelio.tool.call.message']) msgs += `<div class="section">Call</div>${renderMessage(a['aelio.tool.call.message'], 'from requesting LLM output')}`;
+      if (a['aelio.tool.result.message']) msgs += `<div class="section">Result</div>${renderMessage(a['aelio.tool.result.message'], 'sent back in the next request')}`;
+      if (a['aelio.tool.requested_by']) msgs += `<div class="section">Requested by</div><a class="link mono" data-span-link="${esc(a['aelio.tool.requested_by'])}">${esc(a['aelio.tool.requested_by'])}</a>`;
+    }
+    d.innerHTML = `<div class="dhead">${kindBadge(s)}<h2>${esc(s.name)}</h2>${spanFlags(s)}</div>
+      <div class="dim" style="font-size:12px;margin-bottom:8px">case <a class="link mono" data-case-link="${esc(s.trace_id)}">${esc(short(s.trace_id, 12))}</a> · span <span class="mono">${esc(s.span_id)}</span> · ${fmtTime(s.start_ns)} · ${fmtMs(durMs(s))}${a['aelio.llm.ttft_ms'] != null ? ' · first token ' + fmtMs(a['aelio.llm.ttft_ms']) : ''}</div>
+      ${msgs}
+      <div class="section">Span attributes</div>${kvHTML(a)}
+      <div class="section">Resource</div>${kvHTML(s.resource)}`;
+    return;
+  }
+  if (sel.type === 'content') {
+    const c = S.contents[sel.id];
+    if (!c) { d.innerHTML = '<div class="empty">This content record is no longer in the collector.</div>'; return; }
+    const refs = S.spans.filter((s) => {
+      const a = s.attributes;
+      return (a['aelio.llm.input.messages'] || []).includes(c.hash) || (a['aelio.llm.output.messages'] || []).includes(c.hash) || [a['aelio.llm.tool_defs'], a['aelio.tool.call.message'], a['aelio.tool.result.message']].includes(c.hash);
+    });
+    let body; try { body = jsonHTML(JSON.parse(c.body)); } catch { body = esc(c.body); }
+    d.innerHTML = `<div class="dhead"><span class="badge">${esc(c.kind)}</span><h2>Content record</h2>${c.redacted ? '<span class="badge warn">redacted</span>' : ''}</div>
+      <div class="dim mono" style="font-size:12px;margin-bottom:8px">${esc(c.hash)} · ${fmtNum(c.bytes)} bytes · ${esc(c.service || '')}</div>
+      ${renderMessage(c.hash)}
+      <div class="section">Referenced by ${refs.length} span${refs.length === 1 ? '' : 's'}</div>
+      ${refs.length ? `<table><tbody>${refs.map((s) => spanRow(s)).join('')}</tbody></table>` : '<div class="dim">No span in the current view references it.</div>'}
+      <div class="section">Body as exported (canonical JSON)</div><pre class="json">${body}</pre>
+      <div class="section">Log record attributes</div>${kvHTML(c.attributes)}`;
+  }
+}
+
+// ---- events ------------------------------------------------------------------
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-tab],[data-case],[data-span],[data-content],[data-span-link],[data-content-link],[data-case-link]');
+  if (!t) return;
+  const ds = t.dataset;
+  if (ds.tab) { S.tab = ds.tab; render(); return; }
+  if (ds.case) {
+    if (S.openCases.has(ds.case) && S.sel?.id === ds.case) S.openCases.delete(ds.case); else S.openCases.add(ds.case);
+    S.sel = { type: 'case', id: ds.case };
+  } else if (ds.span || ds.spanLink) S.sel = { type: 'span', id: ds.span || ds.spanLink };
+  else if (ds.content || ds.contentLink) S.sel = { type: 'content', id: ds.content || ds.contentLink };
+  else if (ds.caseLink) { S.sel = { type: 'case', id: ds.caseLink }; S.openCases.add(ds.caseLink); }
+  render();
+  if (!t.closest('#lview')) $('dview').scrollTop = 0;
+});
+
+let timer = null;
+function schedule() { clearInterval(timer); if ($('auto').checked) timer = setInterval(() => { if (!document.hidden) load(); }, 2000); }
+$('auto').addEventListener('change', schedule);
+$('refresh').addEventListener('click', load);
+$('service').addEventListener('change', () => { S.sel = null; load(); });
+$('q').addEventListener('input', render);
+$('reset').addEventListener('click', async () => {
+  if (!confirm('Clear every span and content record this collector has received? This cannot be undone.')) return;
+  await fetch('/debug/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  S.sel = null; S.openCases.clear(); load();
+});
+load(); schedule();
+</script>
+</body>
+</html>
