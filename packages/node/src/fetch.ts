@@ -1,6 +1,7 @@
 // fetch boundary adapter. Hot path: route match, byte references, timestamps. No parsing on the event loop.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { currentScope, suppressed } from './context.js';
+import { newSpanId } from './cases.js';
+import { currentScope, noteLlmCall, suppressed } from './context.js';
 import { detectRoute } from './providers.js';
 import type { Job } from './recorder.js';
 
@@ -166,7 +167,9 @@ export function begin(host: CaptureHost, input: unknown, init: RequestInit | und
     nbytes: 0,
     seq: 0,
     maxCaptureBytes: host.maxCaptureBytes,
+    spanId: newSpanId(),
   };
+  noteLlmCall(job.spanId!);
   const cap = new Capture(host, job);
   if (parts.body !== null) {
     const n = parts.body.length;

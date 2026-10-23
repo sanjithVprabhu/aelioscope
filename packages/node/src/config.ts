@@ -1,6 +1,7 @@
 // Immutable SDK configuration: explicit options > environment > defaults (same rules as Python build_config).
 import { existsSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
+import { ScopeError, validateOpaque } from './context.js';
 
 export const SANDBOX_KEYS = new Set(['sandbox-aelio-key', 'sandbox-provider-key']);
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -12,6 +13,15 @@ export class ConfigError extends Error {
 export interface RedactModule {
   module: string;
   exportName: string;
+}
+
+/** A feature: the tools that make it up and the tool whose delivery is its outcome. */
+export interface WorkflowSpec {
+  name: string;
+  tools: string[];
+  terminal: string;
+  /** Tools that deliver something to the user. */
+  reply?: string[];
 }
 
 export interface InitOptions {
@@ -33,6 +43,13 @@ export interface InitOptions {
   retryTtlMs?: number;
   pendingToolTtlMs?: number;
   maxExportAttempts?: number;
+  workflows?: WorkflowSpec[];
+  /** Secret for hashing end-user ids (withUser); required to use withUser. Env AELIO_USER_HASH_KEY. */
+  userHashKey?: string | null;
+  /** Allowlist of argument fields copied into aelio.tool.values: { tool: [field, ...] }. */
+  toolValues?: Record<string, string[]>;
+  /** Path of constraints.yaml; enables the policy gate in withStep('tool', ...). Env AELIO_POLICY. */
+  policy?: string | null;
 }
 
 export interface Config {
@@ -55,6 +72,72 @@ export interface Config {
   retryTtlMs: number;
   pendingToolTtlMs: number;
   maxExportAttempts: number;
+  workflows: WorkflowSpec[];
+  userHashKey: string | null;
+  toolValues: [string, string[]][];
+  policy: string | null;
+}
+
+const FIELD = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+
+function buildToolValues(raw: unknown): [string, string[]][] {
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new ConfigError('toolValues must map a tool name to a list of argument field names');
+  const out: [string, string[]][] = [];
+  for (const [tool, fields] of Object.entries(raw as Record<string, unknown>)) {
+    try {
+      validateOpaque('tool name', tool);
+    } catch (e) {
+      if (e instanceof ScopeError) throw new ConfigError(e.message);
+      throw e;
+    }
+    if (!Array.isArray(fields) || !fields.length || !fields.every((f) => typeof f === 'string' && FIELD.test(f)) || new Set(fields).size !== fields.length) {
+      throw new ConfigError(`toolValues['${tool}'] must be a non-empty list of distinct field names (letters, digits, _)`);
+    }
+    out.push([tool, [...(fields as string[])]]);
+  }
+  return out.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}
+
+function buildPolicyPath(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !existsSync(raw)) throw new ConfigError('policy must be the path of an existing constraints.yaml file');
+  return resolve(raw);
+}
+
+function buildUserHashKey(raw: unknown): string | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || raw.length < 16) throw new ConfigError('userHashKey must be a secret string of at least 16 characters');
+  return raw;
+}
+
+function buildWorkflows(raw: unknown): WorkflowSpec[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new ConfigError('workflows must be an array of {name, tools, terminal}');
+  const out: WorkflowSpec[] = [];
+  for (const w of raw as unknown[]) {
+    const keys = w !== null && typeof w === 'object' ? Object.keys(w) : [];
+    if (!['name', 'tools', 'terminal'].every((k) => keys.includes(k)) || keys.some((k) => !['name', 'tools', 'terminal', 'reply'].includes(k))) throw new ConfigError('each workflow must be an object with name, tools, terminal and optionally reply');
+    const o = w as Record<string, unknown>;
+    let name: string;
+    let tools: string[];
+    try {
+      name = validateOpaque('workflow name', o.name);
+      tools = (Array.isArray(o.tools) ? o.tools : []).map((t) => validateOpaque('workflow tool', t));
+    } catch (e) {
+      if (e instanceof ScopeError) throw new ConfigError(e.message);
+      throw e;
+    }
+    if (!tools.length || new Set(tools).size !== tools.length) throw new ConfigError(`workflow '${name}' needs a non-empty list of distinct tool names`);
+    if (!tools.includes(o.terminal as string)) throw new ConfigError(`workflow '${name}': terminal must be one of its tools`);
+    const reply = o.reply === undefined || o.reply === null ? [] : o.reply;
+    if (!Array.isArray(reply) || new Set(reply).size !== reply.length || reply.some((t) => !tools.includes(t as string))) throw new ConfigError(`workflow '${name}': reply must be a list of distinct tools of the workflow`);
+    if (out.some((x) => x.name === name)) throw new ConfigError(`workflow '${name}' is declared twice`);
+    const spec: WorkflowSpec = { name, tools: Object.freeze([...tools]) as string[], terminal: o.terminal as string };
+    if (reply.length) spec.reply = Object.freeze([...(reply as string[])]) as string[];
+    out.push(Object.freeze(spec));
+  }
+  return out;
 }
 
 export function isLoopback(host: string | null | undefined): boolean {
@@ -150,6 +233,10 @@ export function buildConfig(opts: InitOptions = {}): Config {
     retryTtlMs: nonneg('retryTtlMs', opts.retryTtlMs ?? 120000),
     pendingToolTtlMs: nonneg('pendingToolTtlMs', opts.pendingToolTtlMs ?? 300000),
     maxExportAttempts: nonneg('maxExportAttempts', opts.maxExportAttempts ?? 3, { integer: true, positive: true }),
+    workflows: buildWorkflows(opts.workflows),
+    toolValues: buildToolValues(opts.toolValues),
+    policy: buildPolicyPath(opts.policy !== undefined ? opts.policy : process.env.AELIO_POLICY),
+    userHashKey: buildUserHashKey(opts.userHashKey !== undefined ? opts.userHashKey : process.env.AELIO_USER_HASH_KEY),
   });
 }
 

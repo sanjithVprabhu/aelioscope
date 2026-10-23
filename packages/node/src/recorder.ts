@@ -1,7 +1,8 @@
 // Convert one captured attempt into validated spans and content records.
 import * as P from './providers.js';
-import { CHAIN_ROOT, chainNext, explicitCaseId, pyLoads, rollingChain, sha32 } from './canonical.js';
-import { CaseTracker, newSpanId, type PendingTool } from './cases.js';
+import { canonicalize, CHAIN_ROOT, chainNext, explicitCaseId, pyLoads, rollingChain, sha32 } from './canonical.js';
+import { CaseTracker, newSpanId, newTraceId, type Assignment, type PendingTool } from './cases.js';
+import type { WorkflowSpec } from './config.js';
 import type { Attrs, SpanRecord } from './schema.js';
 
 export interface Scope {
@@ -9,6 +10,34 @@ export interface Scope {
   sessionId: string | null;
   promptId: string | null;
   promptVersion: string | null;
+  workflow: string | null;
+  /** Span id of the enclosing withStep(), if any. */
+  stepParent: string | null;
+  /** Keyed hash of the end user's id; the raw id is never kept. */
+  userHash: string | null;
+}
+
+/** One finished withStep() block, recorded as a manual span. */
+export interface StepJob {
+  kind: string;
+  name: string;
+  spanId: string;
+  /** Snapshot at step start; scope.stepParent is the enclosing step. */
+  scope: Scope;
+  startWallNs: bigint;
+  startMonoNs: bigint;
+  endMonoNs: bigint;
+  errorType: string | null;
+  seq: number;
+  /** Tool steps: the model's tool call this execution answers. */
+  callId?: string | null;
+  /** Tool steps: the last LLM call made before the step. */
+  requestedBy?: string | null;
+  chargeUsd?: number | null;
+  /** Tool steps: argument values given by the app. */
+  values?: Record<string, unknown> | null;
+  /** Tool steps: the gate's decision, when a policy is loaded. */
+  gate?: { decision: string; rule_id: string | null; violations: string[]; unscoped: boolean; policy_version: string; latency_us: number } | null;
 }
 
 /** One captured attempt transferred from the event loop to the worker. Times are bigint nanoseconds. */
@@ -31,6 +60,8 @@ export interface Job {
   nbytes: number;
   seq: number;
   maxCaptureBytes?: number;
+  /** Assigned when the request is sent, so app code can link to this call. */
+  spanId?: string | null;
 }
 
 export interface Envelope {
@@ -52,7 +83,71 @@ function concat(chunks: [bigint, Uint8Array][]): Uint8Array {
 }
 
 export class Recorder {
-  constructor(readonly tracker: CaseTracker, readonly norm: P.Normalizer, readonly serviceName: string, readonly environment: string | null, readonly stats: StatsSink) {}
+  /** A tool may belong to several workflows: tool -> [workflow, role][]. */
+  private readonly toolWorkflow = new Map<string, [string, 'step' | 'reply' | 'terminal'][]>();
+
+  private readonly toolValues: Map<string, string[]>;
+
+  constructor(
+    readonly tracker: CaseTracker,
+    readonly norm: P.Normalizer,
+    readonly serviceName: string,
+    readonly environment: string | null,
+    readonly stats: StatsSink,
+    workflows: WorkflowSpec[] = [],
+    toolValues: [string, string[]][] = [],
+    /** (caseKey, tokens): feeds the gate's per-case token count. */
+    readonly onTokens: ((caseKey: string, n: number) => void) | null = null,
+  ) {
+    this.toolValues = new Map(toolValues);
+    for (const w of workflows) {
+      for (const t of w.tools) {
+        const list = this.toolWorkflow.get(t) ?? [];
+        list.push([w.name, t === w.terminal ? 'terminal' : w.reply?.includes(t) ? 'reply' : 'step']);
+        this.toolWorkflow.set(t, list);
+      }
+    }
+  }
+
+  /** Allowlisted argument fields as canonical JSON: numbers, booleans and redacted strings up to 256 chars. */
+  private values(tool: string, raw: unknown): string | null {
+    const fields = this.toolValues.get(tool);
+    if (!fields || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out: Record<string, unknown> = {};
+    for (const f of fields) {
+      const v = (raw as Record<string, unknown>)[f];
+      if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) out[f] = v;
+      else if (typeof v === 'string') out[f] = [...this.norm.r.text(v)[0]].slice(0, 256).join('');
+    }
+    return Object.keys(out).length ? canonicalize(out) : null;
+  }
+
+  private callArgs(msg: P.Content | undefined, callId: string): unknown {
+    if (!msg) return null;
+    try {
+      for (const part of (JSON.parse(msg.body) as { parts: Record<string, unknown>[] }).parts) {
+        if (part.type === 'tool_call' && part.id === callId) return JSON.parse(part.args as string);
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * Pick the tool's workflow: the enclosing withWorkflow() scope if the tool belongs to it, else the tool's only
+   * workflow. A shared tool outside a matching scope is ambiguous and gets no role; the backend can resolve it from
+   * the aelio.workflows resource attribute. Otherwise the scope (if any) names the feature.
+   */
+  private workflowAttrs(a: Attrs, toolName: string | null, scopeWorkflow: string | null | undefined, failed: boolean, observed = true): void {
+    const cands = (toolName ? this.toolWorkflow.get(toolName) : undefined) ?? [];
+    const declared = cands.find((c) => c[0] === scopeWorkflow) ?? (cands.length === 1 ? cands[0] : undefined);
+    if (declared) {
+      a['aelio.workflow.name'] = declared[0];
+      a['aelio.workflow.role'] = declared[1];
+      if (declared[1] === 'terminal') a['aelio.workflow.outcome'] = !observed ? 'not_observed' : failed ? 'failed' : 'delivered';
+    } else if (scopeWorkflow) a['aelio.workflow.name'] = scopeWorkflow;
+  }
 
   private parseResponse(job: Job, pr: P.ParsedRequest): P.ParsedResponse {
     const api = job.route.api;
@@ -180,7 +275,7 @@ export class Recorder {
       tool_defs: pr.toolDefs ? pr.toolDefs.match || pr.toolDefs.hash : '',
     }), 'utf8'));
     const assign = this.tracker.assign({ explicitCaseId: explicit, scope: scopeKey, fingerprint, retryAttempt: job.retryAttempt, previousResponseId: pr.previousResponseId, parent: pr.ok ? matchParent : null });
-    const spanId = newSpanId();
+    const spanId = job.spanId ?? newSpanId();
     const endMono = job.endMonoNs || job.startMonoNs;
     const startNs = job.startWallNs;
     const endNs = wall(job, endMono);
@@ -211,8 +306,14 @@ export class Recorder {
     };
     if (assign.source === 'explicit') a['aelio.case.key'] = scope.caseKey!;
     if (scope.sessionId) a['aelio.session.id'] = scope.sessionId;
+    if (scope.userHash) a['aelio.user.hash'] = scope.userHash;
     if (scope.promptId) a['aelio.prompt.id'] = scope.promptId;
     if (scope.promptVersion) a['aelio.prompt.version'] = scope.promptVersion;
+    if (scope.stepParent) {
+      a['aelio.step.parent'] = scope.stepParent;
+      this.tracker.noteStepCase(scope.stepParent, assign, assign.source === 'explicit' ? scope.caseKey : null);
+    }
+    if (scope.workflow) a['aelio.workflow.name'] = scope.workflow;
     if (resp.partial) a['aelio.capture.reason'] = resp.reason || 'missing_terminal';
     if (job.status !== null) a['http.response.status_code'] = job.status;
     const opt: [string, string | number | null][] = [
@@ -224,6 +325,7 @@ export class Recorder {
       ['aelio.llm.response.model', resp.responseModel],
       ['aelio.llm.response.id', resp.responseId],
       ['aelio.llm.response.status', resp.status],
+      ['aelio.llm.response.service_tier', resp.serviceTier],
     ];
     for (const [k, v] of opt) if (v !== null) a[k] = v;
     if (pr.toolDefs) a['aelio.llm.tool_defs'] = pr.toolDefs.hash;
@@ -240,6 +342,7 @@ export class Recorder {
       if (resp.finishReason) a['aelio.llm.finish_reason'] = resp.finishReason;
       if (resp.finishRaw) a['aelio.llm.finish_reason.raw'] = resp.finishRaw;
       if (resp.toolCallCount !== null) a['aelio.llm.tool_calls.count'] = resp.toolCallCount;
+      if (Object.keys(resp.builtinCalls).length) a['aelio.llm.builtin_tool_calls'] = canonicalize(resp.builtinCalls);
       if (resp.usage !== null && resp.usageRaw !== null) {
         a['aelio.usage.status'] = 'reported';
         a['aelio.usage.raw'] = resp.usageRaw;
@@ -286,8 +389,13 @@ export class Recorder {
 
     if (success) {
       this.tracker.registerSuccess({ scope: scopeKey, caseId: assign.caseId, fingerprint, chainSelves: matchSelves, responseId: resp.responseId });
+      if (this.onTokens && assign.source === 'explicit' && resp.usage) {
+        const n = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens'].reduce((t, k) => t + (resp.usage![k] ?? 0), 0);
+        if (n) this.onTokens(scope.caseKey!, n);
+      }
       for (const [callId, name, msgHash] of resp.toolCalls) {
-        this.tracker.addPending({ caseId: assign.caseId, spanId, callId, name, callMessage: msgHash, startNs: maxBig(endNs, startNs), source: assign.source, confidence: assign.confidence, caseKey: assign.source === 'explicit' ? scope.caseKey : null });
+        const vals = this.toolValues.has(name) ? this.values(name, this.callArgs(contents.get(msgHash), callId)) : null;
+        this.tracker.addPending({ caseId: assign.caseId, spanId, callId, name, callMessage: msgHash, startNs: maxBig(endNs, startNs), source: assign.source, confidence: assign.confidence, caseKey: assign.source === 'explicit' ? scope.caseKey : null, workflow: scope.workflow, userHash: scope.userHash, values: vals });
       }
     } else if (resp.failed) {
       this.tracker.registerFailure({ fingerprint, caseId: assign.caseId });
@@ -311,6 +419,8 @@ export class Recorder {
       'aelio.tool.requested_by': tool.spanId,
     };
     if (tool.caseKey) a['aelio.case.key'] = tool.caseKey;
+    if (tool.userHash) a['aelio.user.hash'] = tool.userHash;
+    if (tool.values) a['aelio.tool.values'] = tool.values;
     let status: 'UNSET' | 'ERROR' = 'UNSET';
     if (resultHash !== null) {
       a['aelio.tool.result.status'] = 'observed';
@@ -326,6 +436,7 @@ export class Recorder {
       a['aelio.tool.result.status'] = 'not_observed';
       a['aelio.tool.result.reason'] = reason || 'ttl_expired';
     }
+    this.workflowAttrs(a, tool.name, tool.workflow, status === 'ERROR', resultHash !== null);
     return {
       trace_id: tool.caseId,
       span_id: newSpanId(),
@@ -337,6 +448,76 @@ export class Recorder {
       status,
       status_message: (a['error.type'] as string | undefined) ?? '',
       attributes: a,
+    };
+  }
+
+  recordStep(job: StepJob): Envelope {
+    const scope = job.scope;
+    let assign: Assignment;
+    let caseKey: string | null = null;
+    if (scope.caseKey) {
+      assign = { caseId: explicitCaseId(scope.caseKey, this.environment, this.serviceName), source: 'explicit', confidence: 1 };
+      caseKey = scope.caseKey;
+    } else {
+      // A step joins the case of the first span recorded inside it; a step with none starts its own case.
+      const inner = this.tracker.takeStepCase(job.spanId);
+      [assign, caseKey] = inner ?? [{ caseId: newTraceId(), source: 'new', confidence: 1 }, null];
+    }
+    if (scope.stepParent) this.tracker.noteStepCase(scope.stepParent, assign, caseKey);
+    const a: Attrs = {
+      'aelio.span.kind': job.kind,
+      'aelio.capture.layer': 'manual',
+      'aelio.timing.source': 'measured',
+      'aelio.case.id': assign.caseId,
+      'aelio.case.source': assign.source,
+      'aelio.case.confidence': assign.confidence,
+      'aelio.capture.partial': false,
+    };
+    if (caseKey && assign.source === 'explicit') a['aelio.case.key'] = caseKey;
+    if (scope.sessionId) a['aelio.session.id'] = scope.sessionId;
+    if (scope.userHash) a['aelio.user.hash'] = scope.userHash;
+    if (job.kind === 'tool') {
+      a['aelio.tool.name'] = job.name;
+      if (job.callId) a['aelio.tool.call_id'] = job.callId;
+      if (job.requestedBy) a['aelio.tool.requested_by'] = job.requestedBy;
+    } else a['aelio.step.name'] = job.name;
+    if (scope.stepParent) a['aelio.step.parent'] = scope.stepParent;
+    if (job.chargeUsd !== undefined && job.chargeUsd !== null) a['aelio.step.charge_usd'] = job.chargeUsd;
+    if (job.kind === 'tool') {
+      const vals = this.values(job.name, job.values);
+      if (vals) a['aelio.tool.values'] = vals;
+      const g = job.gate;
+      if (g) {
+        a['aelio.gate.decision'] = g.decision;
+        a['aelio.gate.policy_version'] = g.policy_version;
+        a['aelio.gate.latency_us'] = g.latency_us;
+        a['aelio.gate.violations'] = canonicalize(g.violations);
+        if (g.rule_id) a['aelio.gate.rule_id'] = g.rule_id;
+        if (g.unscoped) a['aelio.gate.unscoped'] = true;
+      }
+    }
+    let status: 'UNSET' | 'ERROR' = 'UNSET';
+    if (job.errorType !== null) {
+      status = 'ERROR';
+      a['error.type'] = job.errorType;
+    }
+    this.workflowAttrs(a, job.kind === 'tool' ? job.name : null, scope.workflow, status === 'ERROR');
+    const dur = job.endMonoNs > job.startMonoNs ? job.endMonoNs - job.startMonoNs : 0n;
+    return {
+      seq: job.seq,
+      contents: [],
+      spans: [{
+        trace_id: assign.caseId,
+        span_id: job.spanId,
+        parent_span_id: '',
+        name: `${job.kind} ${job.name}`,
+        kind: 1,
+        start_ns: job.startWallNs,
+        end_ns: job.startWallNs + dur,
+        status,
+        status_message: (a['error.type'] as string | undefined) ?? '',
+        attributes: a,
+      }],
     };
   }
 

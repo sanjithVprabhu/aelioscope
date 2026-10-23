@@ -586,13 +586,15 @@ export interface ParsedResponse {
   reason: string | null;
   ttft: bigint | null;
   normalizationErrors: number;
+  serviceTier: string | null;
+  builtinCalls: Record<string, number>;
 }
 
 export function newResponse(over: Partial<ParsedResponse> = {}): ParsedResponse {
   return {
     outputs: [], alternatives: [], toolCalls: [], toolCallCount: null, responseId: null, responseModel: null,
     finishReason: null, finishRaw: null, status: null, usage: null, usageRaw: null, errorType: null,
-    failed: false, partial: false, reason: null, ttft: null, normalizationErrors: 0, ...over,
+    failed: false, partial: false, reason: null, ttft: null, normalizationErrors: 0, serviceTier: null, builtinCalls: {}, ...over,
   };
 }
 
@@ -811,6 +813,31 @@ function registerToolCalls(pr: ParsedResponse, msg: Content): void {
   }
 }
 
+// Responses output items the client executes; every other *_call item is a provider-run (built-in) tool.
+const CLIENT_CALL_ITEMS = new Set(['function_call', 'custom_tool_call', 'computer_call', 'local_shell_call', 'shell_call', 'apply_patch_call']);
+
+/** Provider-run tool invocations in a response, by tool, counted from the response itself (not from content). */
+function builtinCalls(api: string, obj: Obj): Record<string, number> {
+  const out: Record<string, number> = {};
+  const add = (k: string): void => {
+    out[k] = (out[k] ?? 0) + 1;
+  };
+  if (api === RESPONSES) {
+    for (const item of list(get(obj, 'output'))) {
+      const t = isObj(item) ? get(item, 'type') : undefined;
+      if (typeof t === 'string' && t.endsWith('_call') && !CLIENT_CALL_ITEMS.has(t) && safe(t)) add(t.slice(0, -'_call'.length));
+    }
+  } else if (api === MESSAGES) {
+    for (const b of list(get(obj, 'content'))) {
+      if (!isObj(b)) continue;
+      const t = get(b, 'type');
+      const name = t === 'server_tool_use' ? safe(get(b, 'name')) : t === 'mcp_tool_use' ? 'mcp' : null;
+      if (name) add(name);
+    }
+  }
+  return out;
+}
+
 export function parseResponseObj(api: string, obj: unknown, norm: Normalizer): ParsedResponse {
   const pr = newResponse();
   if (!isObj(obj)) {
@@ -822,6 +849,9 @@ export function parseResponseObj(api: string, obj: unknown, norm: Normalizer): P
   const model = get(obj, 'model');
   pr.responseId = typeof id === 'string' ? id : null;
   pr.responseModel = typeof model === 'string' ? model : null;
+  const usageObj = get(obj, 'usage');
+  pr.serviceTier = safe(get(obj, 'service_tier')) ?? (api === MESSAGES && isObj(usageObj) ? safe(get(usageObj, 'service_tier')) : null);
+  pr.builtinCalls = builtinCalls(api, obj);
   try {
     if (api === CHAT) {
       const choices = list(or(get(obj, 'choices'), [])).filter(isObj);
@@ -956,7 +986,7 @@ export function assembleChat(events: SSEEvent[], n: number | null): StreamResult
       error = safe(get(err, 'type')) ?? safe(get(err, 'code')) ?? 'stream_error';
       continue;
     }
-    for (const k of ['id', 'model']) {
+    for (const k of ['id', 'model', 'service_tier']) {
       const v = get(d, k);
       if (typeof v === 'string') meta[k] = v;
     }
@@ -1002,6 +1032,7 @@ export function assembleChat(events: SSEEvent[], n: number | null): StreamResult
   const obj: Obj = {
     id: meta.id ?? null,
     model: meta.model ?? null,
+    service_tier: meta.service_tier ?? null,
     choices: sorted.map(([i, c]) => {
       const tools = [...c.tools.entries()].sort((a, b) => a[0] - b[0]).map(([, t]) => ({ id: t.id, type: 'function', function: { name: t.name, arguments: t.args } }));
       return { index: i, finish_reason: c.finish, message: { role: 'assistant', content: c.content, refusal: c.refusal, tool_calls: tools.length ? tools : null } } as unknown as Json;

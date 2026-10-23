@@ -10,6 +10,12 @@ export interface FieldSpec {
   const?: unknown;
   min?: number;
   max?: number;
+  /** Allowed only on spans of this aelio.capture.layer; `required` applies only there. */
+  layer?: string;
+  /** Required on spans of this layer, optional on the others. */
+  required_on?: string;
+  /** Name of a pattern in `patterns` the string value must match. */
+  pattern?: string;
 }
 
 export interface Fields {

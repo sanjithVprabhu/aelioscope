@@ -6,7 +6,7 @@ import { CaseTracker, type PendingTool } from './cases.js';
 import { ExportCoordinator, HttpTransport, type Marker } from './exporter.js';
 import { contentAttrs } from './protobuf.js';
 import { Normalizer } from './providers.js';
-import { Recorder, type Envelope, type Job } from './recorder.js';
+import { Recorder, type Envelope, type Job, type StepJob } from './recorder.js';
 import { makeRedactor, type RedactFn } from './redact.js';
 import { validateContent, validateSpan } from './schema.js';
 import { SharedStats, SLOT } from './stats.js';
@@ -14,13 +14,14 @@ import { FIELDS } from './contract.js';
 
 export type ToWorker =
   | { t: 'job'; job: Job }
+  | { t: 'step'; job: StepJob }
   | { t: 'flush'; id: number; seq: number; since: number }
   | { t: 'shutdown_tools'; seq: number }
   | { t: 'advance_clock'; ms: number }
   | { t: 'test'; op: 'pause' | 'resume' | 'fail_records' | 'max_pending'; value?: number }
   | { t: 'stop' };
 
-export type FromWorker = { t: 'flushed'; id: number; failed: number } | { t: 'ready' } | { t: 'stopped' };
+export type FromWorker = { t: 'flushed'; id: number; failed: number } | { t: 'ready' } | { t: 'stopped' } | { t: 'tokens'; caseKey: string; n: number };
 
 interface WorkerInit {
   cfg: Config;
@@ -120,6 +121,18 @@ function handle(m: ToWorker): void {
     processed(job.seq);
     exporter.submit(out);
     sweep();
+  } else if (m.t === 'step') {
+    let out: Envelope | Marker;
+    try {
+      out = validated(recorder!.recordStep(m.job));
+      stats.add('processed', 1);
+    } catch {
+      stats.add('internal_errors', 1);
+      stats.drop('processing_error');
+      out = { seq: m.job.seq, marker: true, failed: true };
+    }
+    processed(m.job.seq);
+    exporter.submit(out);
   } else if (m.t === 'flush') {
     const since = m.since;
     const env = expiredEnvelope(tracker.expiredTools(), m.seq);
@@ -187,7 +200,8 @@ const timer = setInterval(() => {
 void loadRedact().then((fn) => {
   const redactor = makeRedactor(fn, cfg.redactionPolicy);
   redactErrors = () => redactor.errors;
-  recorder = new Recorder(tracker, new Normalizer(redactor), cfg.serviceName, cfg.environment, stats);
+  const onTokens = cfg.policy ? (caseKey: string, n: number): void => port.postMessage({ t: 'tokens', caseKey, n } satisfies FromWorker) : null;
+  recorder = new Recorder(tracker, new Normalizer(redactor), cfg.serviceName, cfg.environment, stats, cfg.workflows, cfg.toolValues, onTokens);
   if (!paused) drainBacklog();
   port.postMessage({ t: 'ready' } satisfies FromWorker);
 });

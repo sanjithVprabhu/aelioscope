@@ -104,6 +104,10 @@ export interface PendingTool {
   source: string;
   confidence: number;
   caseKey: string | null;
+  workflow?: string | null;
+  userHash?: string | null;
+  /** Canonical JSON of allowlisted call arguments. */
+  values?: string | null;
 }
 
 // Per-entry byte estimates calibrated against measured V8/CPython retention (bench/retained.mjs).
@@ -115,12 +119,23 @@ export class CaseTracker {
   responses: BoundedTTLMap<[string, string], Set<string>>;
   failed: BoundedTTLMap<string, Set<string>>;
   pending: BoundedTTLMap<[string, string, string], PendingTool>;
+  /** Open manual step span id -> assignment and case key of the first span recorded inside it. */
+  steps: BoundedTTLMap<string, [Assignment, string | null]>;
 
   constructor(readonly clock: () => number, readonly retryTtlS = 120, readonly toolTtlS = 300, readonly chainTtlS = 1800) {
     this.chains = new BoundedTTLMap(50_000, 8 << 20, chainTtlS, clock, undefined, caseSetSize);
     this.responses = new BoundedTTLMap(50_000, 8 << 20, chainTtlS, clock, undefined, caseSetSize);
     this.failed = new BoundedTTLMap(10_000, 8 << 20, retryTtlS, clock, (k) => k, caseSetSize);
     this.pending = new BoundedTTLMap(50_000, 16 << 20, toolTtlS, clock, undefined, pendingSize);
+    this.steps = new BoundedTTLMap(50_000, 8 << 20, toolTtlS, clock, (k) => k);
+  }
+
+  noteStepCase(stepSpanId: string, assign: Assignment, caseKey: string | null): void {
+    if (this.steps.get(stepSpanId) === undefined) this.steps.set(stepSpanId, [assign, caseKey]);
+  }
+
+  takeStepCase(stepSpanId: string): [Assignment, string | null] | undefined {
+    return this.steps.pop(stepSpanId);
   }
 
   /** Sets are capped at two IDs: assignment only distinguishes one case from ambiguous. */

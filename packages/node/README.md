@@ -12,6 +12,16 @@ await aelio.flush({ timeoutMs: 5000 });
 await aelio.shutdown({ timeoutMs: 5000 });
 ```
 
+- Declare features with `init({ workflows: [{ name, tools, terminal }] })`. Record work the wire layer cannot see with
+  `withStep(kind, name, fn)` (`tool`, `agent`, `retrieval`, `guardrail`, `handoff`, `embedding`, `chain`); a throw,
+  rejection or `step.fail(type)` marks it failed, and `step.charge(usd)` reports what the step itself cost. Pass
+  `{ callId }` as the fourth argument when executing a tool the model called. `withWorkflow(name, fn)` tags the calls
+  inside with the feature. `withUser(id, fn)` tags everything inside with a keyed hash of the end user's id (requires
+  `userHashKey`); wrap one user message in `withStep('turn', ...)` and each delivery to the user in `withStep('reply', ...)`.
+- `init({ policy: 'policy/constraints.yaml', toolValues: { issue_refund: ['amount'] } })` enforces declared rules on
+  tool steps: `withStep('tool', 'issue_refund', fn, { values: { amount } })` throws `Blocked` (return `e.payload` to the
+  model) when a block-mode rule refuses the call, and sets `step.warning` for warn-mode rules. Allowlisted argument
+  values are exported as `aelio.tool.values`.
 - Call `init()` before constructing provider clients. Clients that captured a `fetch` reference earlier are not
   observed; pass `fetch: aelio.instrumentFetch(savedFetch)` to such clients.
 - `flush()` / `shutdown()` resolve to `{ completed, timedOut, pendingJobs, pendingExports, failedExports }` and never

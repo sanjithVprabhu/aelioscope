@@ -74,6 +74,7 @@ function typeOk(spec: FieldSpec, v: unknown): string | null {
   if (!ok) return `expected ${t}`;
   const rv = raw(v);
   if (spec.enum && !ENUMS[spec.enum]!.has(rv as string)) return 'value not in enum';
+  if (spec.pattern && !PAT[spec.pattern]!.test(rv as string)) return `must match ${spec.pattern} pattern`;
   if ('const' in spec && rv !== spec.const) return `must equal ${String(spec.const)}`;
   if (spec.min !== undefined && typeof rv === 'number' && rv < spec.min) return `below minimum ${spec.min}`;
   if (spec.max !== undefined && typeof rv === 'number' && rv > spec.max) return `above maximum ${spec.max}`;
@@ -83,6 +84,7 @@ function typeOk(spec: FieldSpec, v: unknown): string | null {
 const COMMON_REG: Record<string, FieldSpec> = { ...FIELDS.span_common };
 const LLM_REG: Record<string, FieldSpec> = { ...FIELDS.span_common, ...FIELDS.llm };
 const TOOL_REG: Record<string, FieldSpec> = { ...FIELDS.span_common, ...FIELDS.tool };
+const MANUAL_KINDS: Set<unknown> = new Set(FIELDS.enums.manual_span_kind);
 
 function forbidden(key: string): boolean {
   return FIELDS.forbidden_prefixes.some((p) => key === p || key.startsWith(p));
@@ -112,16 +114,21 @@ export function validateSpan(span: SpanRecord): string[] {
   else if (span.end_ns < span.start_ns) errs.push('timestamps: end before start');
   if (span.status !== 'UNSET' && span.status !== 'ERROR') errs.push('status: must be UNSET or ERROR');
   const kind = a['aelio.span.kind'];
+  const layer = a['aelio.capture.layer'];
   const reg = kind === 'llm' ? LLM_REG : kind === 'tool' ? TOOL_REG : COMMON_REG;
   for (const [key, v] of Object.entries(a)) {
     if (forbidden(key)) { errs.push(`${key}: forbidden derived field`); continue; }
     const spec = reg[key];
     if (!spec) { errs.push(`${key}: not allowed on ${String(kind ?? 'unknown')} span`); continue; }
     if (spec.reserved) { errs.push(`${key}: reserved, not emitted in this release`); continue; }
+    if (spec.layer !== undefined && spec.layer !== layer) { errs.push(`${key}: only allowed on ${spec.layer} spans`); continue; }
     const e = typeOk(spec, v);
     if (e) errs.push(`${key}: ${e}`);
   }
-  for (const [key, spec] of Object.entries(reg)) if (spec.required && !(key in a)) errs.push(`${key}: required`);
+  for (const [key, spec] of Object.entries(reg)) {
+    const needed = (spec.required && (spec.layer ?? layer) === layer) || (spec.required_on !== undefined && spec.required_on === layer);
+    if (needed && !(key in a)) errs.push(`${key}: required`);
+  }
   if (errs.length) return errs;
   return cross(span, a, kind as string, span.status);
 }
@@ -137,6 +144,31 @@ function cross(span: SpanRecord, a: Attrs, kind: string, status: string): string
   if (has('aelio.case.key') && src !== 'explicit') e.push('aelio.case.key: only allowed with explicit case source');
   if (src === 'explicit' && conf !== 1) e.push('aelio.case.confidence: explicit requires 1.0');
   if (src === 'ambiguous' && conf !== 0) e.push('aelio.case.confidence: ambiguous requires 0.0');
+  const layer = a['aelio.capture.layer'];
+  if (layer === 'manual') {
+    if (!MANUAL_KINDS.has(kind)) e.push('aelio.span.kind: llm spans are wire-captured only');
+    if (a['aelio.timing.source'] !== 'measured') e.push('aelio.timing.source: manual spans are measured');
+    if (kind === 'tool' && has('aelio.step.name')) e.push('aelio.step.name: manual tool spans are named by aelio.tool.name');
+    if (kind !== 'tool' && !has('aelio.step.name')) e.push('aelio.step.name: required on manual spans');
+  } else if (kind !== 'llm' && kind !== 'tool') e.push(`aelio.span.kind: ${kind} spans are manual only`);
+  const decision = a['aelio.gate.decision'];
+  if (decision === undefined) {
+    if (Object.keys(a).some((k) => k.startsWith('aelio.gate.'))) e.push('aelio.gate.decision: required with any aelio.gate field');
+  } else {
+    if ((decision === 'warn' || decision === 'block') !== has('aelio.gate.rule_id')) e.push('aelio.gate.rule_id: present exactly when the gate warned or blocked');
+    if (decision === 'block' && (status !== 'ERROR' || a['error.type'] !== 'gate_blocked')) e.push('aelio.gate.decision: block requires ERROR with error.type=gate_blocked');
+    if (!has('aelio.gate.policy_version')) e.push('aelio.gate.policy_version: required with a gate decision');
+  }
+  const role = a['aelio.workflow.role'];
+  const outcome = a['aelio.workflow.outcome'];
+  if ((role !== undefined || outcome !== undefined) && !has('aelio.workflow.name')) e.push('aelio.workflow.name: required with workflow.role or workflow.outcome');
+  if ((role !== undefined || outcome !== undefined) && kind !== 'tool') e.push('aelio.workflow.role: only on tool spans');
+  if ((outcome !== undefined) !== (role === 'terminal')) e.push('aelio.workflow.outcome: present exactly on terminal workflow tools');
+  if (outcome !== undefined) {
+    if ((outcome === 'failed') !== (status === 'ERROR')) e.push('aelio.workflow.outcome: failed exactly when status is ERROR');
+    if (layer === 'wire' && (outcome === 'not_observed') !== (a['aelio.tool.result.status'] === 'not_observed')) e.push('aelio.workflow.outcome: not_observed exactly when the tool result was not observed');
+    if (layer === 'manual' && outcome === 'not_observed') e.push('aelio.workflow.outcome: manual tools always observe their result');
+  }
   if (kind === 'llm') {
     if (a['aelio.timing.source'] !== 'measured') e.push('aelio.timing.source: llm spans are measured');
     const partial = a['aelio.capture.partial'];
@@ -150,7 +182,7 @@ function cross(span: SpanRecord, a: Attrs, kind: string, status: string): string
     }
     if (has('aelio.llm.ttft_ms') && !a['aelio.llm.request.stream']) e.push('aelio.llm.ttft_ms: only allowed on streaming requests');
     if (has('aelio.llm.retry.attempt') !== has('aelio.llm.retry.source')) e.push('aelio.llm.retry.source: required exactly with retry.attempt');
-  } else if (kind === 'tool') {
+  } else if (kind === 'tool' && layer === 'wire') {
     if (a['aelio.timing.source'] !== 'reconstructed') e.push('aelio.timing.source: wire tool spans are reconstructed');
     if (has('http.response.status_code')) e.push('http.response.status_code: not allowed on tool spans');
     if (a['aelio.tool.result.status'] === 'observed') {

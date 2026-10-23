@@ -8,6 +8,8 @@ export * as schema from './schema.js';
 export * as protobuf from './protobuf.js';
 export * as config from './config.js';
 export * as context from './context.js';
+export * as user from './user.js';
+export * as policy from './policy.js';
 export { Recorder } from './recorder.js';
 export { SharedStats, SLOT } from './stats.js';
 export { FIELDS, POLICY } from './contract.js';

@@ -5,11 +5,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { buildConfig, ConfigError, identity, type Config, type InitOptions } from './config.js';
+import { canonicalize } from './canonical.js';
+import { Gate } from './policy.js';
 import { SCHEMA_VERSION } from './contract.js';
 import { Capture, wrapFetch, WRAPPED, type CaptureHost } from './fetch.js';
 import { validateResource, type Attrs } from './schema.js';
 import { emptyStats, SharedStats, SLOT } from './stats.js';
 import { VERSION } from './version.js';
+import type { StepJob } from './recorder.js';
 import type { FromWorker, ToWorker } from './worker.js';
 
 export interface FlushResult {
@@ -57,6 +60,7 @@ export class Runtime implements CaptureHost {
   private refs = 0;
   private captureTimer: NodeJS.Timeout;
   installedFetch: { wrapper: typeof fetch; orig: typeof fetch } | null = null;
+  readonly gate: Gate | null = null;
 
   constructor(readonly cfg: Config) {
     this.compatibleHosts = new Set(cfg.compatibleHosts);
@@ -69,7 +73,18 @@ export class Runtime implements CaptureHost {
       'aelio.sdk.language': 'javascript',
       'aelio.content.capture': cfg.captureContent,
       'aelio.redaction.policy': cfg.redactionPolicy,
+      // The SDK records every supported call it observes; there is no sampler.
+      'aelio.sampling.rate': 1,
     };
+    if (cfg.policy) {
+      try {
+        this.gate = new Gate(cfg.policy, () => this.stats.add('internal_errors', 1));
+      } catch (e) {
+        throw new ConfigError(`policy ${cfg.policy}: ${(e as Error).message}`);
+      }
+      this.resource['aelio.sdk.gate'] = true;
+    }
+    if (cfg.workflows.length) this.resource['aelio.workflows'] = canonicalize({ workflows: cfg.workflows.map((w) => ({ name: w.name, terminal: w.terminal, tools: [...w.tools], ...(w.reply?.length ? { reply: [...w.reply] } : {}) })) });
     if (cfg.serviceVersion) this.resource['service.version'] = cfg.serviceVersion;
     if (cfg.environment) this.resource['deployment.environment.name'] = cfg.environment;
     const errs = validateResource(this.resource);
@@ -84,6 +99,7 @@ export class Runtime implements CaptureHost {
         this.flushes.get(m.id)?.(m.failed);
         this.flushes.delete(m.id);
       } else if (m.t === 'stopped') this.resolveStopped();
+      else if (m.t === 'tokens') this.gate?.addTokens(m.caseKey, m.n);
     });
     this.worker.on('error', () => this.stats.add('internal_errors', 1));
     this.worker.on('exit', () => {
@@ -133,6 +149,12 @@ export class Runtime implements CaptureHost {
     this.stats.add('captured', 1);
     cap.job.seq = this.stats.slotAdd(SLOT.seq, 1);
     this.post({ t: 'job', job: cap.job });
+  }
+
+  /** Same FIFO as captures, so spans recorded inside the step are assigned before the step itself. */
+  submitStep(job: StepJob): void {
+    job.seq = this.stats.slotAdd(SLOT.seq, 1);
+    this.post({ t: 'step', job });
   }
 
   private expireCaptures(now: bigint): void {
