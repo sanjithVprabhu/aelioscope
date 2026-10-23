@@ -11,6 +11,7 @@ import argparse
 import base64
 import gzip
 import json
+import os
 import sys
 import threading
 import time
@@ -26,6 +27,7 @@ from opentelemetry.proto.collector.logs.v1 import logs_service_pb2 as logs_svc
 from opentelemetry.proto.collector.trace.v1 import trace_service_pb2 as trace_svc
 
 from . import validate as V
+from .storage import PersistWriter, content_row, ingest_row, open_store, row_content, row_span, safe_url, span_row
 
 EXPECTED_AUTH = "Bearer sandbox-aelio-key"
 MAX_COMPRESSED = 8 << 20
@@ -59,6 +61,7 @@ class Store:
         self.lock = threading.RLock()
         self.epoch = 0
         self.keep_exports = 0  # >0 retains that many decoded export requests (interactive inspection only)
+        self.persist: PersistWriter | None = None  # set by Collector(store_url=...); reset() never touches it
         self.reset()
 
     def reset(self) -> int:
@@ -79,7 +82,23 @@ class Store:
             self.fault_hits: list[dict[str, Any]] = []
             self.exports: list[dict[str, Any]] = []
             self.export_seq = 0
+            # One record per export request (per resource): what arrived, what was accepted, what was rejected.
+            self.ingest: list[dict[str, Any]] = []
             return self.epoch
+
+    def record_ingest(self, signal: str, http_status: int, group: dict[str, Any] | None = None, error: str = "") -> None:
+        g = group or {}
+        res = g.get("resource") or {}
+        row = ingest_row(
+            signal=signal, http_status=http_status, resource=res,
+            received=g.get("received", 0), accepted=g.get("accepted", 0), duplicates=g.get("duplicates", 0),
+            rejected=g.get("rejected", 0), error=g.get("error") or error,
+        )
+        with self.lock:
+            self.ingest.append(row)
+            del self.ingest[: max(0, len(self.ingest) - 100_000)]
+        if self.persist:
+            self.persist.submit("ingest", row)
 
     def record_export(self, entry: dict[str, Any]) -> None:
         with self.lock:
@@ -110,13 +129,17 @@ class Store:
             self.resources[inst] = plain
         return plain, errs
 
-    def ingest_traces(self, req: Any) -> tuple[int, str]:
+    def ingest_traces(self, req: Any) -> tuple[int, str, list[dict[str, Any]]]:
         rejected, first_err = 0, ""
+        groups: list[dict[str, Any]] = []
         with self.lock:
             for rs in req.resource_spans:
                 resource, rerrs = self._resource(rs.resource)
+                g = {"resource": resource, "received": 0, "accepted": 0, "duplicates": 0, "rejected": 0, "error": ""}
+                groups.append(g)
                 for ss in rs.scope_spans:
                     for sp in ss.spans:
+                        g["received"] += 1
                         attrs = {kv.key: V.any_value_to_typed(kv.value) for kv in sp.attributes}
                         rec = {
                             "trace_id": sp.trace_id.hex(),
@@ -133,6 +156,8 @@ class Store:
                         errs = rerrs + V.validate_span(rec)
                         if errs:
                             rejected += 1
+                            g["rejected"] += 1
+                            g["error"] = g["error"] or f"{rec['span_id']}: {errs[0]}"[:300]
                             first_err = first_err or f"{rec['span_id']}: {errs[0]}"
                             self.validation_errors.append({"signal": "traces", "id": rec["span_id"], "errors": errs})
                             continue
@@ -142,25 +167,37 @@ class Store:
                         if old is not None:
                             if old["attributes"] == stored["attributes"] and old["start_ns"] == stored["start_ns"]:
                                 self.duplicate_spans += 1
+                                g["duplicates"] += 1
                             else:
                                 self.span_conflicts.append({"trace_id": key[0], "span_id": key[1]})
+                                g["rejected"] += 1
+                                g["error"] = g["error"] or f"{key[1]}: conflicting redelivery"
                             continue
+                        g["accepted"] += 1
                         self.spans[key] = stored
-        return rejected, first_err
+                        if self.persist:
+                            self.persist.submit("spans", span_row(stored))
+        return rejected, first_err, groups
 
-    def ingest_logs(self, req: Any) -> tuple[int, str]:
+    def ingest_logs(self, req: Any) -> tuple[int, str, list[dict[str, Any]]]:
         rejected, first_err = 0, ""
+        groups: list[dict[str, Any]] = []
         with self.lock:
             for rl in req.resource_logs:
                 resource, rerrs = self._resource(rl.resource)
+                g = {"resource": resource, "received": 0, "accepted": 0, "duplicates": 0, "rejected": 0, "error": ""}
+                groups.append(g)
                 for sl in rl.scope_logs:
                     for lr in sl.log_records:
+                        g["received"] += 1
                         attrs = {kv.key: V.any_value_to_typed(kv.value) for kv in lr.attributes}
                         body = V.any_value_to_typed(lr.body)
                         errs = rerrs + V.validate_content(lr.event_name, body, attrs)
                         h = V.plain(attrs.get("aelio.content.hash", ("string", "")))
                         if errs:
                             rejected += 1
+                            g["rejected"] += 1
+                            g["error"] = g["error"] or f"{h}: {errs[0]}"[:300]
                             first_err = first_err or f"{h}: {errs[0]}"
                             self.validation_errors.append({"signal": "logs", "id": h, "errors": errs})
                             continue
@@ -168,9 +205,13 @@ class Store:
                         if old is not None:
                             if old["body"] == body[1]:
                                 self.duplicate_contents += 1
+                                g["duplicates"] += 1
                             else:
                                 self.hash_conflicts.append({"hash": h})
+                                g["rejected"] += 1
+                                g["error"] = g["error"] or f"{h}: hash conflict"
                             continue
+                        g["accepted"] += 1
                         self.contents[h] = {
                             "event_name": lr.event_name,
                             "attributes": {k: V.plain(v) for k, v in attrs.items()},
@@ -183,7 +224,47 @@ class Store:
                             "sdk": resource.get("aelio.sdk.name"),
                             "service": resource.get("service.name"),
                         }
-        return rejected, first_err
+                        if self.persist:
+                            self.persist.submit("contents", content_row(self.contents[h]))
+        return rejected, first_err, groups
+
+    def load(self, spans: list[dict[str, Any]], contents: list[dict[str, Any]], ingest: list[dict[str, Any]] | None = None) -> None:
+        """Fill an empty store with already-validated records (read back from persistent storage)."""
+        with self.lock:
+            for s in spans:
+                self.spans[(s["trace_id"], s["span_id"])] = s
+            for c in contents:
+                self.contents[c["hash"]] = c
+            for r in ingest or []:
+                self.ingest.append(r)
+                self.count(f"{r['signal']}:{r['http_status']}")
+                if r["http_status"] == 401:
+                    self.auth_failures += 1
+                elif r["http_status"] == 200:
+                    self.auth_valid_requests += 1
+
+    def ingest_summary(self, service: str | None = None) -> dict[str, Any]:
+        """D3 / S3 inputs: records received vs mapped per signal, ingest errors, last arrival per source."""
+        rows = [r for r in self.ingest if not service or r["service_name"] in (service, "")]
+        out: dict[str, Any] = {}
+        for sig, unit in (("traces", "spans"), ("logs", "logs")):
+            rs = [r for r in rows if r["signal"] == sig]
+            received = sum(r["received"] for r in rs)
+            mapped = sum(r["accepted"] + r["duplicates"] for r in rs)
+            out[f"raw_{unit}"], out[f"mapped_{unit}"], out[f"unmapped_{unit}"] = received, mapped, received - mapped
+        errors = [r for r in rows if r["http_status"] != 200 or r["rejected"]]
+        out["ingest_errors"] = len(errors)
+        out["last_error"] = max(errors, key=lambda r: r["received_at_ms"])["error"] if errors else None
+        ok = [r for r in rows if r["http_status"] == 200]
+        out["last_ingest_ms"] = max((r["received_at_ms"] for r in ok), default=None)
+        sources: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for r in ok:
+            k = (r["service_name"], r["sdk_name"], r["sdk_version"])
+            src = sources.setdefault(k, {"service_name": k[0], "sdk_name": k[1], "sdk_version": k[2], "requests": 0, "last_ingest_ms": 0})
+            src["requests"] += 1
+            src["last_ingest_ms"] = max(src["last_ingest_ms"], r["received_at_ms"])
+        out["sources"] = sorted(sources.values(), key=lambda x: -x["last_ingest_ms"])
+        return out
 
     # -- queries -------------------------------------------------------------------
     def _filtered_spans(self, service: str | None = None) -> list[dict[str, Any]]:
@@ -214,7 +295,7 @@ class Store:
                 for key in ("aelio.llm.tool_defs", "aelio.tool.call.message", "aelio.tool.result.message"):
                     if key in a:
                         ref(s, a[key])
-                if a.get("aelio.span.kind") == "tool":
+                if a.get("aelio.span.kind") == "tool" and a.get("aelio.capture.layer") == "wire":
                     req = by_id.get(a["aelio.tool.requested_by"])
                     if req is None:
                         link_errors.append({"span_id": s["span_id"], "error": "requested_by span not received"})
@@ -231,6 +312,7 @@ class Store:
                             if not any(p.get("type") == ptype and p.get("id") == a["aelio.tool.call_id"] for p in parts):
                                 link_errors.append({"span_id": s["span_id"], "error": f"{key} lacks {ptype} {a['aelio.tool.call_id']}"})
             kinds = [s["attributes"]["aelio.span.kind"] for s in spans]
+            extra = {"persistence": self.persist.stats()} if self.persist else {}
             msg_refs = {h for h in referenced if self.contents.get(h, {}).get("kind") == "message"}
             def_refs = {h for h in referenced if self.contents.get(h, {}).get("kind") == "tool_defs"}
             return {
@@ -254,6 +336,8 @@ class Store:
                 "auth_valid": self.auth_failures == 0 and self.auth_valid_requests > 0,
                 "fault_hits": len(self.fault_hits),
                 "sdks": sorted({str(r.get("aelio.sdk.name")) for r in self.resources.values()}),
+                "ingest": self.ingest_summary(service),
+                **extra,
             }
 
     def records(self, kind: str, offset: int, limit: int, service: str | None) -> dict[str, Any]:
@@ -273,6 +357,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: bytes = b"", ctype: str = "application/json", headers: dict[str, str] | None = None) -> None:
+        self.sent_status = code
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -323,11 +408,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403)
         if url.path in ("/", "/dashboard"):
             return self._send(200, DASHBOARD.read_bytes(), "text/html; charset=utf-8")
-        if url.path == "/debug/summary":
-            return self._json(200, self.store.reconcile(q.get("service")))
-        if url.path == "/debug/records":
-            return self._json(200, self.store.records(q.get("kind", "spans"), int(q.get("offset", 0)), int(q.get("limit", 1000)), q.get("service")))
+        if url.path in ("/debug/summary", "/debug/records"):
+            store = self.store
+            if q.get("source") == "store":
+                store = self._from_persistent(q.get("service"))
+                if store is None:
+                    return
+            if url.path == "/debug/summary":
+                return self._json(200, store.reconcile(q.get("service")))
+            return self._json(200, store.records(q.get("kind", "spans"), int(q.get("offset", 0)), int(q.get("limit", 1000)), q.get("service")))
         self._send(404)
+
+    def _from_persistent(self, service: str | None) -> Store | None:
+        """A throwaway Store filled from the database, so every debug view also works on persisted data."""
+        w = self.store.persist
+        if w is None:
+            self._json(400, {"error": "this collector has no persistent store; start it with --store URL"})
+            return None
+        try:
+            spans = [row_span(r) for r in w.store.fetch_spans(service)]
+            contents = [row_content(r) for r in w.store.fetch_contents()]
+            ingest = w.store.fetch_ingest()
+        except Exception as exc:
+            self._json(502, {"error": f"reading {w.backend} failed: {exc}"[:400]})
+            return None
+        view = Store()
+        view.load(spans, contents, ingest)
+        view.epoch = self.store.epoch
+        return view
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
@@ -352,19 +460,24 @@ class Handler(BaseHTTPRequestHandler):
         st = self.store
         body = self._read_body()
         if body is None:
+            st.record_ingest(signal, getattr(self, "sent_status", 400), error="request body rejected (size or encoding)")
             return
         with st.lock:
             if self.headers.get("Authorization") != EXPECTED_AUTH:
                 st.auth_failures += 1
                 st.count(f"{signal}:401")
-                return self._send(401, b"")
+                self._send(401, b"")
+                st.record_ingest(signal, 401, error="authentication failed")
+                return
             st.auth_valid_requests += 1
         fault = st.take_fault(signal)
         if fault and fault["kind"] in ("status", "unavailable", "auth"):
             code = 401 if fault["kind"] == "auth" else int(fault["status"])
             st.count(f"{signal}:{code}")
             hdrs = {"Retry-After": str(fault["retry_after"])} if fault.get("retry_after") is not None else None
-            return self._send(code, b"", headers=hdrs)
+            self._send(code, b"", headers=hdrs)
+            st.record_ingest(signal, code, error=f"injected fault {fault['kind']}")
+            return
         try:
             if signal == "traces":
                 req = trace_svc.ExportTraceServiceRequest.FromString(body)
@@ -372,12 +485,16 @@ class Handler(BaseHTTPRequestHandler):
                 req = logs_svc.ExportLogsServiceRequest.FromString(body)
         except DecodeError:
             st.count(f"{signal}:400")
-            return self._send(400, b"malformed protobuf", "text/plain")
+            self._send(400, b"malformed protobuf", "text/plain")
+            st.record_ingest(signal, 400, error="malformed protobuf")
+            return
         if fault and fault["kind"] == "partial_success":
             n = sum(len(ss.spans) for rs in req.resource_spans for ss in rs.scope_spans) if signal == "traces" else sum(len(sl.log_records) for rl in req.resource_logs for sl in rl.scope_logs)
             st.count(f"{signal}:200-partial")
             return self._send(200, self._response(signal, n, "fault: partial success"), "application/x-protobuf")
-        rejected, err = st.ingest_traces(req) if signal == "traces" else st.ingest_logs(req)
+        rejected, err, groups = st.ingest_traces(req) if signal == "traces" else st.ingest_logs(req)
+        for g in groups:
+            st.record_ingest(signal, 200, g)
         if fault and fault["kind"] == "disconnect_after_accept":
             st.count(f"{signal}:accepted-disconnect")
             self.close_connection = True
@@ -428,8 +545,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class Collector:
-    def __init__(self, host: str = "127.0.0.1", port: int = 0) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 0, store_url: str | None = None) -> None:
         self.store = Store()
+        if store_url:
+            backend = open_store(store_url)
+            backend.ensure_schema()  # fail at startup, not on the first export, if the database is unusable
+            self.store.persist = PersistWriter(backend, store_url)
         handler = type("BoundHandler", (Handler,), {"store": self.store})
         self.server = ThreadingHTTPServer((host, port), handler)
         self.server.daemon_threads = True
@@ -447,20 +568,30 @@ class Collector:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+        if self.store.persist:
+            self.store.persist.close()
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Aelio sandbox OTLP collector")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=4318)
+    ap.add_argument("--store", default=os.environ.get("AELIO_COLLECTOR_STORE") or None,
+                    help="persist accepted records: clickhouse://user:pass@host:8123/db or sqlite:///path.db (env AELIO_COLLECTOR_STORE)")
     args = ap.parse_args(argv)
-    c = Collector(args.host, args.port)
-    print(json.dumps({"ready": True, "url": c.url, "port": c.server.server_address[1], "schema_versions": SCHEMA_VERSIONS}), flush=True)
+    c = Collector(args.host, args.port, args.store)
+    ready = {"ready": True, "url": c.url, "port": c.server.server_address[1], "schema_versions": SCHEMA_VERSIONS}
+    if args.store:
+        ready["store"] = safe_url(args.store)
+    print(json.dumps(ready), flush=True)
     print(f"Dashboard: {c.url}/dashboard", file=sys.stderr, flush=True)
     try:
         c.server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        if c.store.persist:
+            c.store.persist.close()
     return 0
 
 

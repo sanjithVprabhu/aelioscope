@@ -96,6 +96,8 @@ def _check(spec: dict[str, Any], tv: Typed) -> str | None:
     pv = plain(tv)
     if "enum" in spec and pv not in ENUMS[spec["enum"]]:
         return f"invalid enum value {pv!r}"
+    if "pattern" in spec and not PATTERNS[spec["pattern"]].fullmatch(pv):
+        return f"does not match {spec['pattern']} pattern"
     if "const" in spec and pv != spec["const"]:
         return f"expected {spec['const']!r}"
     if "min" in spec and isinstance(pv, (int, float)) and pv < spec["min"]:
@@ -134,7 +136,7 @@ def canonical_ok(text: str) -> bool:
         return False
 
 
-def _check_attrs(attrs: dict[str, Typed], registry: dict[str, Any], scope: str) -> list[str]:
+def _check_attrs(attrs: dict[str, Typed], registry: dict[str, Any], scope: str, layer: str | None = None) -> list[str]:
     errs = []
     for key, tv in attrs.items():
         if key.startswith(FORBIDDEN):
@@ -147,11 +149,15 @@ def _check_attrs(attrs: dict[str, Typed], registry: dict[str, Any], scope: str) 
         if spec.get("reserved"):
             errs.append(f"{key}: reserved")
             continue
+        if "layer" in spec and spec["layer"] != layer:
+            errs.append(f"{key}: only allowed on {spec['layer']} spans")
+            continue
         e = _check(spec, tv)
         if e:
             errs.append(f"{key}: {e}")
     for key, spec in registry.items():
-        if spec.get("required") and key not in attrs:
+        needed = (spec.get("required") and spec.get("layer", layer) == layer) or ("required_on" in spec and spec["required_on"] == layer)
+        if needed and key not in attrs:
             errs.append(f"{key}: missing required attribute")
     return errs
 
@@ -186,7 +192,9 @@ def validate_span(span: dict[str, Any]) -> list[str]:
         reg.update(REGISTRY["llm"])
     elif kind == "tool":
         reg.update(REGISTRY["tool"])
-    errs.extend(_check_attrs(attrs, reg, f"{kind or 'unknown'} span"))
+    layer_tv = attrs.get("aelio.capture.layer")
+    layer = layer_tv[1] if layer_tv and layer_tv[0] == "string" else None
+    errs.extend(_check_attrs(attrs, reg, f"{kind or 'unknown'} span", layer))
     if errs:
         return errs
     a = {k: plain(v) for k, v in attrs.items()}
@@ -197,6 +205,31 @@ def validate_span(span: dict[str, Any]) -> list[str]:
         ("aelio.case.key" not in a or a["aelio.case.source"] == "explicit", "aelio.case.key: only with explicit source"),
         (a["aelio.case.source"] != "explicit" or a["aelio.case.confidence"] == 1, "aelio.case.confidence: explicit must be 1"),
         (a["aelio.case.source"] != "ambiguous" or a["aelio.case.confidence"] == 0, "aelio.case.confidence: ambiguous must be 0"),
+    ]
+    if layer == "manual":
+        rules += [
+            (kind in ENUMS["manual_span_kind"], "aelio.span.kind: llm is wire-captured only"),
+            (a["aelio.timing.source"] == "measured", "aelio.timing.source: manual spans must be measured"),
+            (kind != "tool" or "aelio.step.name" not in a, "aelio.step.name: manual tool spans use aelio.tool.name"),
+            (kind == "tool" or "aelio.step.name" in a, "aelio.step.name: missing on manual span"),
+        ]
+    else:
+        rules.append((kind in ("llm", "tool"), f"aelio.span.kind: {kind} is manual only"))
+    decision = a.get("aelio.gate.decision")
+    rules += [
+        (decision is not None or not any(k.startswith("aelio.gate.") for k in a), "aelio.gate.decision: missing with gate fields"),
+        (decision is None or (decision in ("warn", "block")) == ("aelio.gate.rule_id" in a), "aelio.gate.rule_id: must accompany warn/block only"),
+        (decision != "block" or (status == "ERROR" and a.get("error.type") == "gate_blocked"), "aelio.gate.decision: block requires ERROR gate_blocked"),
+        (decision is None or "aelio.gate.policy_version" in a, "aelio.gate.policy_version: missing with decision"),
+    ]
+    role, outcome = a.get("aelio.workflow.role"), a.get("aelio.workflow.outcome")
+    rules += [
+        (not (role or outcome) or "aelio.workflow.name" in a, "aelio.workflow.name: missing with role/outcome"),
+        (not (role or outcome) or kind == "tool", "aelio.workflow.role: only on tool spans"),
+        ((outcome is not None) == (role == "terminal"), "aelio.workflow.outcome: must be present exactly on terminal tools"),
+        (outcome is None or (outcome == "failed") == (status == "ERROR"), "aelio.workflow.outcome: failed must match ERROR status"),
+        (outcome is None or layer != "wire" or (outcome == "not_observed") == (a.get("aelio.tool.result.status") == "not_observed"), "aelio.workflow.outcome: not_observed must match unobserved result"),
+        (outcome is None or layer != "manual" or outcome != "not_observed", "aelio.workflow.outcome: manual tools observe their result"),
     ]
     if kind == "llm":
         partial = a["aelio.capture.partial"]
@@ -211,7 +244,7 @@ def validate_span(span: dict[str, Any]) -> list[str]:
             ("aelio.llm.ttft_ms" not in a or a["aelio.llm.request.stream"], "aelio.llm.ttft_ms: on non-streaming request"),
             (("aelio.llm.retry.attempt" in a) == ("aelio.llm.retry.source" in a), "aelio.llm.retry.source: must pair with retry.attempt"),
         ]
-    else:
+    elif kind == "tool" and layer == "wire":
         observed = a["aelio.tool.result.status"] == "observed"
         rules += [
             (a["aelio.timing.source"] == "reconstructed", "aelio.timing.source: wire tool must be reconstructed"),

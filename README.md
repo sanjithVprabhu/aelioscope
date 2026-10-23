@@ -47,6 +47,21 @@ Chat through the real OpenAI or Anthropic client, instrumented by the Python SDK
 
 Switch the API, toggle the weather tool, streaming and content capture, or Reset. To see redaction, turn the tool off and type an email or card number. The wire tab shows what the client received; the content tab shows what was exported.
 
+## Collector dashboard and persistent storage
+
+The collector serves a dashboard at `/dashboard` (for example http://127.0.0.1:4318/dashboard) covering everything it has received: cases, spans, content and issues.
+
+To keep data across restarts, give the collector a store URL. Storage is database-agnostic: the collector writes through `aelio_sandbox.storage.TelemetryStore`, and every backend has the same `aelio_spans` / `aelio_contents` tables.
+
+```bash
+docker compose -f sandbox/clickhouse/docker-compose.yml up -d          # open-source ClickHouse on 127.0.0.1:8123
+export AELIO_COLLECTOR_STORE=clickhouse://aelio:aelio-local@127.0.0.1:8123/aelio   # or sqlite:///abs/path/aelio.db
+.venv/bin/python -m aelio_sandbox.collector --port 4318
+.venv/bin/python -m aelio_sandbox.storage - stats                       # row counts; also: spans, copy-from <collector-url>
+```
+
+Records are acknowledged once they are in memory and written to the database in the background. Retries are idempotent. In the dashboard, set **Source → Database** to read the data back from the store. To query it directly, use `docker exec -it aelio-clickhouse clickhouse-client --user aelio --password aelio-local -d aelio`. Set `AELIO_TEST_CLICKHOUSE=clickhouse://aelio:aelio-local@127.0.0.1:8123/aelio_test` to include ClickHouse in the sandbox tests.
+
 ## Single scenario
 
 `.venv/bin/python -m aelio_sandbox.run --languages python,node --apis chat,responses,anthropic --scenario weather-two-cities --output artifacts/weather`, then `.venv/bin/python -m aelio_sandbox.verify artifacts/weather --strict`.

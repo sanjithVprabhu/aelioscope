@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import urllib.error
 import urllib.request
@@ -107,3 +108,42 @@ def test_collector_dashboard_served_and_guarded(server):
         with pytest.raises(urllib.error.HTTPError) as e:
             opener.open(req, timeout=10)
         assert e.value.code == 403
+
+
+STORES = ["sqlite"] + (["clickhouse"] if os.environ.get("AELIO_TEST_CLICKHOUSE") else [])
+
+
+@pytest.mark.parametrize("backend", STORES)
+def test_persisted_records_read_back_identical(server, backend, tmp_path):
+    from aelio_sandbox.storage import PersistWriter, open_store
+
+    app, url = server
+    store_url = f"sqlite:///{tmp_path}/aelio.db" if backend == "sqlite" else os.environ["AELIO_TEST_CLICKHOUSE"]
+    db = open_store(store_url)
+    db.ensure_schema()
+    if backend == "clickhouse":  # dedicated test database; start empty
+        db._request("TRUNCATE TABLE aelio_spans")
+        db._request("TRUNCATE TABLE aelio_contents")
+    post(url + "/api/reset", {})
+    store = app.collector.store
+    store.persist = PersistWriter(db, store_url)
+    try:
+        post(url + "/api/send", {"api": "chat", "tools": True, "text": "weather in Chennai and Pune?"})
+        post(url + "/api/send", {"api": "anthropic", "stream": True, "tools": False, "text": "mail jane@example.com"})
+        assert aelio.flush(timeout_s=10.0).completed
+        assert store.persist.flush(10.0)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        get = lambda p: json.loads(opener.open(app.collector.url + p, timeout=10).read())
+        live, saved = get("/debug/summary"), get("/debug/summary?source=store")
+        assert live["persistence"]["errors"] == 0 and live["persistence"]["pending"] == 0
+        assert saved["ingest"] == live["ingest"] and live["ingest"]["raw_spans"] > 0
+        for k in ("unique_llm_spans", "unique_tool_spans", "unique_cases", "unique_message_records", "unique_tool_def_records", "missing_content", "link_errors"):
+            assert saved[k] == live[k], k
+        for kind in ("spans", "contents"):
+            assert get(f"/debug/records?kind={kind}&limit=1000&source=store")["items"] == get(f"/debug/records?kind={kind}&limit=1000")["items"]
+        # Clearing the live collector does not touch the database.
+        post(url + "/api/reset", {})
+        assert get("/debug/summary?source=store")["unique_llm_spans"] == live["unique_llm_spans"]
+    finally:
+        w, store.persist = store.persist, None
+        w.close()

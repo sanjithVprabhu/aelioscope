@@ -1,0 +1,29 @@
+# Local open-source ClickHouse for persisting what the sandbox collector receives.
+#   docker compose -f sandbox/clickhouse/docker-compose.yml up -d
+# Then start the collector with --store clickhouse://aelio:aelio-local@127.0.0.1:8123/aelio
+# Loopback-only ports and local-only credentials; data survives restarts in the named volume.
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    container_name: aelio-clickhouse
+    environment:
+      CLICKHOUSE_DB: aelio
+      CLICKHOUSE_USER: aelio
+      CLICKHOUSE_PASSWORD: aelio-local
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:8123:8123"   # HTTP interface (used by the collector)
+      - "127.0.0.1:9000:9000"   # native protocol (clickhouse-client, BI tools)
+    volumes:
+      - aelio-clickhouse-data:/var/lib/clickhouse
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8123/ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  aelio-clickhouse-data:
