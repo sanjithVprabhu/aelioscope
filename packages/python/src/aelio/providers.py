@@ -505,6 +505,8 @@ class ParsedResponse:
     reason: str | None = None
     ttft_ns: int | None = None
     normalization_errors: int = 0
+    service_tier: str | None = None
+    builtin_calls: dict[str, int] = field(default_factory=dict)
 
 
 def _num(v: Any) -> float | None:
@@ -710,6 +712,28 @@ def _register_tool_calls(pr: ParsedResponse, msg: Content) -> None:
             pr.tool_calls.append((part["id"], part["name"], msg.hash))
 
 
+# Responses output items the client executes; every other *_call item is a provider-run (built-in) tool.
+_CLIENT_CALL_ITEMS = frozenset({"function_call", "custom_tool_call", "computer_call", "local_shell_call", "shell_call", "apply_patch_call"})
+
+
+def _builtin_calls(api: str, obj: dict[str, Any]) -> dict[str, int]:
+    """Provider-run tool invocations in a response, by tool, counted from the response itself (not from content)."""
+    out: dict[str, int] = {}
+    if api == RESPONSES:
+        for item in obj.get("output") or []:
+            t = item.get("type") if isinstance(item, dict) else None
+            if isinstance(t, str) and t.endswith("_call") and t not in _CLIENT_CALL_ITEMS and _safe(t):
+                out[t[: -len("_call")]] = out.get(t[: -len("_call")], 0) + 1
+    elif api == MESSAGES:
+        for b in obj.get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            name = _safe(b.get("name")) if b.get("type") == "server_tool_use" else "mcp" if b.get("type") == "mcp_tool_use" else None
+            if name:
+                out[name] = out.get(name, 0) + 1
+    return out
+
+
 def parse_response_obj(api: str, obj: Any, norm: Normalizer) -> ParsedResponse:
     pr = ParsedResponse()
     if not isinstance(obj, dict):
@@ -717,6 +741,9 @@ def parse_response_obj(api: str, obj: Any, norm: Normalizer) -> ParsedResponse:
         return pr
     pr.response_id = obj.get("id") if isinstance(obj.get("id"), str) else None
     pr.response_model = obj.get("model") if isinstance(obj.get("model"), str) else None
+    usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+    pr.service_tier = _safe(obj.get("service_tier")) or (_safe(usage.get("service_tier")) if api == MESSAGES else None)
+    pr.builtin_calls = _builtin_calls(api, obj)
     try:
         if api == CHAT:
             choices = sorted((c for c in obj.get("choices") or [] if isinstance(c, dict)), key=lambda c: c.get("index", 0))
@@ -824,7 +851,7 @@ def assemble_chat(events: list[SSEEvent], n: int | None) -> StreamResult:
         if isinstance(d.get("error"), dict):
             error = _safe(d["error"].get("type")) or _safe(d["error"].get("code")) or "stream_error"
             continue
-        for k in ("id", "model"):
+        for k in ("id", "model", "service_tier"):
             if isinstance(d.get(k), str):
                 meta[k] = d[k]
         if isinstance(d.get("usage"), dict):
@@ -859,6 +886,7 @@ def assemble_chat(events: list[SSEEvent], n: int | None) -> StreamResult:
     obj = {
         "id": meta.get("id"),
         "model": meta.get("model"),
+        "service_tier": meta.get("service_tier"),
         "choices": [
             {
                 "index": i,

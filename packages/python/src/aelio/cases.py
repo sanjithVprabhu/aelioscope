@@ -102,6 +102,9 @@ class PendingTool:
     source: str = "new"
     confidence: float = 1.0
     case_key: str | None = None
+    workflow: str | None = None
+    user_hash: str | None = None
+    values: str | None = None  # canonical JSON of allowlisted call arguments
 
 
 # Per-entry byte estimates calibrated against measured V8/CPython retention (bench/retained.mjs).
@@ -123,8 +126,11 @@ class CaseTracker:
     responses: BoundedTTLMap = field(init=False)
     failed: BoundedTTLMap = field(init=False)
     pending: BoundedTTLMap = field(init=False)
+    steps: BoundedTTLMap = field(init=False)
 
     def __post_init__(self) -> None:
+        # Open manual step span id -> (assignment, case key) of the first span recorded inside it.
+        self.steps = BoundedTTLMap(50_000, 8 << 20, self.tool_ttl_s, self.clock, size=lambda k, v: 256)
         self.chains = BoundedTTLMap(50_000, 8 << 20, self.chain_ttl_s, self.clock, size=_case_set_size)
         self.responses = BoundedTTLMap(50_000, 8 << 20, self.chain_ttl_s, self.clock, size=_case_set_size)
         self.failed = BoundedTTLMap(10_000, 8 << 20, self.retry_ttl_s, self.clock, size=_case_set_size)
@@ -173,6 +179,13 @@ class CaseTracker:
         if not parent and not previous_response_id:
             return Assignment(new_trace_id(), "new", 1.0)
         return Assignment(new_trace_id(), "unmatched_continuation", 0.6)
+
+    def note_step_case(self, step_span_id: str, assign: Assignment, case_key: str | None) -> None:
+        if self.steps.get(step_span_id) is None:
+            self.steps.set(step_span_id, (assign, case_key))
+
+    def take_step_case(self, step_span_id: str) -> tuple[Assignment, str | None] | None:
+        return self.steps.pop(step_span_id)
 
     def register_success(self, *, scope: str, case_id: str, fingerprint: str, chain_selves: list[str], response_id: str | None) -> None:
         self.failed.pop(fingerprint)

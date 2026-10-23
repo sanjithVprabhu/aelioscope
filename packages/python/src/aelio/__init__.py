@@ -7,10 +7,12 @@ Initialize before constructing provider clients::
 """
 
 from ._version import __version__
-from .config import ConfigError
-from .context import ScopeError, case, prompt, session
+from .config import ConfigError, Workflow
+from .context import ScopeError, case, prompt, session, user, workflow
 from .requests_adapter import instrument_requests
 from .runtime import FlushResult, aflush, ashutdown, flush, init, shutdown, stats
+from .policy import Blocked, PolicyError
+from .steps import Step, step
 
 __all__ = [
     "__version__",
@@ -27,4 +29,11 @@ __all__ = [
     "session",
     "shutdown",
     "stats",
+    "Step",
+    "step",
+    "Workflow",
+    "workflow",
+    "user",
+    "Blocked",
+    "PolicyError",
 ]

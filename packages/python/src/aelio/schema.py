@@ -77,6 +77,8 @@ def _type_ok(spec: dict[str, Any], v: Any) -> str | None:
         return f"expected {t}"
     if "enum" in spec and v not in _ENUMS[spec["enum"]]:
         return "value not in enum"
+    if "pattern" in spec and not _PAT[spec["pattern"]].match(v):
+        return f"must match {spec['pattern']} pattern"
     if "const" in spec and v != spec["const"]:
         return f"must equal {spec['const']}"
     if "min" in spec and isinstance(v, (int, float)) and v < spec["min"]:
@@ -90,6 +92,7 @@ _FORBIDDEN = tuple(_F["forbidden_prefixes"])
 _SPAN_REGS = {
     kind: {**_F["span_common"], **(_F[kind] if kind in ("llm", "tool") else {})} for kind in ("llm", "tool", None)
 }
+_MANUAL_KINDS = _ENUMS["manual_span_kind"]
 
 
 def _forbidden(key: str) -> bool:
@@ -136,6 +139,7 @@ def validate_span(span: dict[str, Any]) -> list[str]:
         errs.append("status: must be UNSET or ERROR")
 
     kind = attrs.get("aelio.span.kind")
+    layer = attrs.get("aelio.capture.layer")
     reg = _SPAN_REGS[kind if kind in ("llm", "tool") else None]
     for key, v in attrs.items():
         if _forbidden(key):
@@ -148,11 +152,15 @@ def validate_span(span: dict[str, Any]) -> list[str]:
         if spec.get("reserved"):
             errs.append(f"{key}: reserved, not emitted in this release")
             continue
+        if "layer" in spec and spec["layer"] != layer:
+            errs.append(f"{key}: only allowed on {spec['layer']} spans")
+            continue
         e = _type_ok(spec, v)
         if e:
             errs.append(f"{key}: {e}")
     for key, spec in reg.items():
-        if spec.get("required") and key not in attrs:
+        needed = (spec.get("required") and spec.get("layer", layer) == layer) or ("required_on" in spec and spec["required_on"] == layer)
+        if needed and key not in attrs:
             errs.append(f"{key}: required")
     if errs:
         return errs
@@ -175,6 +183,20 @@ def _cross(span: dict[str, Any], a: dict[str, Any], kind: str, status: str) -> l
         e.append("aelio.case.confidence: explicit requires 1.0")
     if src == "ambiguous" and a["aelio.case.confidence"] != 0:
         e.append("aelio.case.confidence: ambiguous requires 0.0")
+    layer = a["aelio.capture.layer"]
+    if layer == "manual":
+        if kind not in _MANUAL_KINDS:
+            e.append("aelio.span.kind: llm spans are wire-captured only")
+        if a["aelio.timing.source"] != "measured":
+            e.append("aelio.timing.source: manual spans are measured")
+        if kind == "tool" and "aelio.step.name" in a:
+            e.append("aelio.step.name: manual tool spans are named by aelio.tool.name")
+        if kind != "tool" and "aelio.step.name" not in a:
+            e.append("aelio.step.name: required on manual spans")
+    elif kind not in ("llm", "tool"):
+        e.append(f"aelio.span.kind: {kind} spans are manual only")
+    e.extend(_workflow(a, kind, layer, status))
+    e.extend(_gate(a, status))
     if kind == "llm":
         if a["aelio.timing.source"] != "measured":
             e.append("aelio.timing.source: llm spans are measured")
@@ -195,7 +217,7 @@ def _cross(span: dict[str, Any], a: dict[str, Any], kind: str, status: str) -> l
             e.append("aelio.llm.ttft_ms: only allowed on streaming requests")
         if ("aelio.llm.retry.attempt" in a) != ("aelio.llm.retry.source" in a):
             e.append("aelio.llm.retry.source: required exactly with retry.attempt")
-    elif kind == "tool":
+    elif kind == "tool" and layer == "wire":
         if a["aelio.timing.source"] != "reconstructed":
             e.append("aelio.timing.source: wire tool spans are reconstructed")
         for k in ("http.response.status_code",):
@@ -217,6 +239,41 @@ def _cross(span: dict[str, Any], a: dict[str, Any], kind: str, status: str) -> l
                 e.append("aelio.tool.result.reason: required when not_observed")
             if status != "UNSET":
                 e.append("status: not_observed tool spans stay UNSET")
+    return e
+
+
+def _gate(a: dict[str, Any], status: str) -> list[str]:
+    e: list[str] = []
+    decision = a.get("aelio.gate.decision")
+    if decision is None:
+        if any(k.startswith("aelio.gate.") for k in a):
+            e.append("aelio.gate.decision: required with any aelio.gate field")
+        return e
+    if (decision in ("warn", "block")) != ("aelio.gate.rule_id" in a):
+        e.append("aelio.gate.rule_id: present exactly when the gate warned or blocked")
+    if decision == "block" and (status != "ERROR" or a.get("error.type") != "gate_blocked"):
+        e.append("aelio.gate.decision: block requires ERROR with error.type=gate_blocked")
+    if "aelio.gate.policy_version" not in a:
+        e.append("aelio.gate.policy_version: required with a gate decision")
+    return e
+
+
+def _workflow(a: dict[str, Any], kind: str, layer: str, status: str) -> list[str]:
+    e: list[str] = []
+    role, outcome = a.get("aelio.workflow.role"), a.get("aelio.workflow.outcome")
+    if (role or outcome) and "aelio.workflow.name" not in a:
+        e.append("aelio.workflow.name: required with workflow.role or workflow.outcome")
+    if (role or outcome) and kind != "tool":
+        e.append("aelio.workflow.role: only on tool spans")
+    if (outcome is not None) != (role == "terminal"):
+        e.append("aelio.workflow.outcome: present exactly on terminal workflow tools")
+    if outcome is not None:
+        if (outcome == "failed") != (status == "ERROR"):
+            e.append("aelio.workflow.outcome: failed exactly when status is ERROR")
+        if layer == "wire" and (outcome == "not_observed") != (a.get("aelio.tool.result.status") == "not_observed"):
+            e.append("aelio.workflow.outcome: not_observed exactly when the tool result was not observed")
+        if layer == "manual" and outcome == "not_observed":
+            e.append("aelio.workflow.outcome: manual tools always observe their result")
     return e
 
 

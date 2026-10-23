@@ -16,6 +16,86 @@ class ConfigError(ValueError):
     """Invalid configuration supplied to aelio.init()."""
 
 
+@dataclass(frozen=True)
+class Workflow:
+    """A feature: the tools that make it up and the tool whose delivery is its outcome."""
+
+    name: str
+    tools: tuple[str, ...]
+    terminal: str
+    reply: tuple[str, ...] = ()  # tools that deliver something to the user
+
+
+_FIELD = __import__("re").compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def _tool_values(raw: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Allowlist of argument fields copied into aelio.tool.values: {tool: [field, ...]}."""
+    from .context import ScopeError, validate_opaque  # noqa: PLC0415
+
+    if raw is None:
+        return ()
+    if not isinstance(raw, dict):
+        raise ConfigError("tool_values must be a mapping of tool name to a list of argument field names")
+    out = []
+    for tool, fields in raw.items():
+        try:
+            validate_opaque("tool name", tool)
+        except ScopeError as exc:
+            raise ConfigError(str(exc)) from None
+        if not isinstance(fields, (list, tuple)) or not fields or not all(isinstance(f, str) and _FIELD.match(f) for f in fields) or len(set(fields)) != len(fields):
+            raise ConfigError(f"tool_values[{tool!r}] must be a non-empty list of distinct field names (letters, digits, _)")
+        out.append((tool, tuple(fields)))
+    return tuple(sorted(out))
+
+
+def _policy_path(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or not os.path.isfile(raw):
+        raise ConfigError("policy must be the path of an existing constraints.yaml file")
+    return os.path.abspath(raw)
+
+
+def _user_hash_key(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str) or len(raw) < 16:
+        raise ConfigError("user_hash_key must be a secret string of at least 16 characters")
+    return raw
+
+
+def _workflows(raw: Any) -> tuple[Workflow, ...]:
+    from .context import ScopeError, validate_opaque  # noqa: PLC0415
+
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise ConfigError("workflows must be a list of {name, tools, terminal}")
+    out: list[Workflow] = []
+    for w in raw:
+        if isinstance(w, Workflow):
+            w = {"name": w.name, "tools": list(w.tools), "terminal": w.terminal, "reply": list(w.reply)}
+        if not isinstance(w, dict) or not {"name", "tools", "terminal"} <= set(w) <= {"name", "tools", "terminal", "reply"}:
+            raise ConfigError("each workflow must be a dict with name, tools, terminal and optionally reply")
+        try:
+            name = validate_opaque("workflow name", w["name"])
+            tools = tuple(validate_opaque("workflow tool", t) for t in (w["tools"] if isinstance(w["tools"], (list, tuple)) else ()))
+        except ScopeError as exc:
+            raise ConfigError(str(exc)) from None
+        if not tools or len(set(tools)) != len(tools):
+            raise ConfigError(f"workflow {name!r} needs a non-empty list of distinct tool names")
+        if w["terminal"] not in tools:
+            raise ConfigError(f"workflow {name!r}: terminal must be one of its tools")
+        reply = w.get("reply") or []
+        if not isinstance(reply, (list, tuple)) or len(set(reply)) != len(reply) or any(t not in tools for t in reply):
+            raise ConfigError(f"workflow {name!r}: reply must be a list of distinct tools of the workflow")
+        if any(o.name == name for o in out):
+            raise ConfigError(f"workflow {name!r} is declared twice")
+        out.append(Workflow(name, tools, w["terminal"], tuple(reply)))
+    return tuple(out)
+
+
 def _env_bool(name: str) -> bool | None:
     raw = os.environ.get(name)
     if raw is None or raw == "":
@@ -62,6 +142,10 @@ class Config:
     retry_ttl_s: float
     pending_tool_ttl_s: float
     max_export_attempts: int
+    workflows: tuple[Workflow, ...] = ()
+    user_hash_key: str | None = field(default=None, repr=False)
+    tool_values: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    policy: str | None = None
     span_exporter: Any = field(default=None, compare=False, repr=False)
     log_exporter: Any = field(default=None, compare=False, repr=False)
     clock: Callable[[], float] | None = field(default=None, compare=False, repr=False)
@@ -77,7 +161,7 @@ class Config:
             self.capture_content, self.redaction_policy, id(self.redact) if callable(self.redact) else self.redact,
             self.compatible_hosts, self.path_prefixes, self.queue_size, self.queue_bytes, self.max_capture_bytes,
             self.schedule_delay_ms, self.export_timeout_s, self.retry_ttl_s, self.pending_tool_ttl_s,
-            self.max_export_attempts, id(self.span_exporter), id(self.log_exporter),
+            self.max_export_attempts, self.workflows, self.user_hash_key, self.tool_values, self.policy, id(self.span_exporter), id(self.log_exporter),
         )
 
 
@@ -104,6 +188,10 @@ def build_config(
     retry_ttl_s: float = 120.0,
     pending_tool_ttl_s: float = 300.0,
     max_export_attempts: int = 3,
+    workflows: Any = None,
+    user_hash_key: str | None = None,
+    tool_values: Any = None,
+    policy: str | None = None,
     span_exporter: Any = None,
     log_exporter: Any = None,
     clock: Callable[[], float] | None = None,
@@ -144,13 +232,13 @@ def build_config(
     if redact is _UNSET:
         redact = "default"
     if redact == "default":
-        policy = redaction_policy or "default-v1"
+        rpolicy = redaction_policy or "default-v1"
     elif redact is None:
-        policy = redaction_policy or "none"
+        rpolicy = redaction_policy or "none"
     elif callable(redact):
         if not redaction_policy:
             raise ConfigError("a custom redact callable requires a versioned redaction_policy name")
-        policy = redaction_policy
+        rpolicy = redaction_policy
     else:
         raise ConfigError("redact must be 'default', None or a callable")
 
@@ -174,7 +262,7 @@ def build_config(
         environment=env,
         capture_content=cc,
         redact=redact,
-        redaction_policy=policy,
+        redaction_policy=rpolicy,
         compatible_hosts=frozenset(hosts),
         path_prefixes=prefixes,
         queue_size=_nonneg("queue_size", queue_size, integer=True, positive=True),
@@ -185,6 +273,10 @@ def build_config(
         retry_ttl_s=_nonneg("retry_ttl_s", retry_ttl_s),
         pending_tool_ttl_s=_nonneg("pending_tool_ttl_s", pending_tool_ttl_s),
         max_export_attempts=_nonneg("max_export_attempts", max_export_attempts, integer=True, positive=True),
+        workflows=_workflows(workflows),
+        tool_values=_tool_values(tool_values),
+        policy=_policy_path(policy if policy is not None else os.environ.get("AELIO_POLICY")),
+        user_hash_key=_user_hash_key(user_hash_key if user_hash_key is not None else os.environ.get("AELIO_USER_HASH_KEY")),
         span_exporter=span_exporter,
         log_exporter=log_exporter,
         clock=clock,

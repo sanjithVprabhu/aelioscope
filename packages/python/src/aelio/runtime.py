@@ -14,11 +14,12 @@ from typing import Any
 
 from . import contract
 from ._version import __version__
+from .canonical import canonicalize
 from .cases import CaseTracker
 from .config import Config, build_config
 from .exporter import ExportCoordinator, Marker, content_attrs
 from .providers import Normalizer
-from .recorder import Envelope, Recorder
+from .recorder import Envelope, Recorder, StepJob
 from .redact import make_redactor
 from .schema import validate_content, validate_resource, validate_span
 from .wire import Capture, Patcher
@@ -89,7 +90,23 @@ class Runtime:
             "aelio.sdk.language": "python",
             "aelio.content.capture": cfg.capture_content,
             "aelio.redaction.policy": cfg.redaction_policy,
+            # The SDK records every supported call it observes; there is no sampler.
+            "aelio.sampling.rate": 1.0,
         }
+        self.gate = None
+        if cfg.policy:
+            from .config import ConfigError  # noqa: PLC0415
+            from .policy import Gate, PolicyError  # noqa: PLC0415
+
+            try:
+                self.gate = Gate(cfg.policy, on_error=lambda: self.stats.add("internal_errors", 1))
+            except (OSError, PolicyError) as exc:
+                raise ConfigError(f"policy {cfg.policy}: {exc}") from None
+            self.resource["aelio.sdk.gate"] = True
+        if cfg.workflows:
+            self.resource["aelio.workflows"] = canonicalize({"workflows": [
+                {"name": w.name, "terminal": w.terminal, "tools": list(w.tools), **({"reply": list(w.reply)} if w.reply else {})} for w in cfg.workflows
+            ]})
         if cfg.service_version:
             self.resource["service.version"] = cfg.service_version
         if cfg.environment:
@@ -101,7 +118,9 @@ class Runtime:
         self.redactor = make_redactor(cfg.redact, cfg.redaction_policy)
         self.norm = Normalizer(self.redactor)
         self.tracker = CaseTracker(clock=self._clock, retry_ttl_s=cfg.retry_ttl_s, tool_ttl_s=cfg.pending_tool_ttl_s)
-        self.recorder = Recorder(tracker=self.tracker, norm=self.norm, service_name=cfg.service_name, environment=cfg.environment, stats=self.stats)
+        self.recorder = Recorder(tracker=self.tracker, norm=self.norm, service_name=cfg.service_name, environment=cfg.environment, stats=self.stats,
+                                 workflows=cfg.workflows, tool_values=cfg.tool_values,
+                                 on_tokens=self.gate.add_tokens if self.gate else None)
         self._q: queue.Queue[Any] = queue.Queue()
         self._lock = threading.Lock()
         self._seq = 0
@@ -149,6 +168,13 @@ class Runtime:
             cap.job.seq = self._seq
             self._q.put_nowait(cap.job)
 
+    def submit_step(self, job: StepJob) -> None:
+        # Same FIFO as captures, so spans recorded inside the step are assigned before the step itself.
+        with self._lock:
+            self._seq += 1
+            job.seq = self._seq
+            self._q.put_nowait(job)
+
     def _submit_control(self, item: Any) -> int:
         with self._lock:
             self._seq += 1
@@ -177,7 +203,7 @@ class Runtime:
                 self.stats.drop("processing_error")
                 out = Marker(getattr(item, "seq", 0), failed=True)
             finally:
-                if not isinstance(item, Marker):
+                if not isinstance(item, (Marker, StepJob)):
                     self._release(item.nbytes)
                     item.chunks = []
                     item.request_body = None
@@ -187,7 +213,7 @@ class Runtime:
             self._sweep(0)
 
     def _process(self, job: Any) -> Any:
-        env = self.recorder.record(job)
+        env = self.recorder.record_step(job) if isinstance(job, StepJob) else self.recorder.record(job)
         self.stats.add("processed", 1)
         self.stats.set("redaction_errors", self.redactor.errors)
         return self._validated(env)

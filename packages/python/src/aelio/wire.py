@@ -9,7 +9,8 @@ import weakref
 from contextvars import ContextVar
 from typing import Any, Callable
 
-from .context import current, suppressed
+from .cases import new_span_id
+from .context import LAST_LLM, current, suppressed
 from .providers import Route, detect_route
 from .recorder import Job
 
@@ -103,7 +104,9 @@ def begin(rt: Any, request: Any) -> Capture | None:
         retry_attempt=_retry_header(request),
         scope=current(),
         max_capture_bytes=rt.cfg.max_capture_bytes,
+        span_id=new_span_id(),
     )
+    LAST_LLM.set(job.span_id)
     cap = Capture(rt, job)
     if body is not None:
         n = len(body)

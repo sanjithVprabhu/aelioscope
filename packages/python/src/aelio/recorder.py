@@ -7,8 +7,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import providers as P
-from .canonical import CHAIN_ROOT, chain_next, explicit_case_id, rolling_chain, sha32
-from .cases import CaseTracker, PendingTool, new_span_id
+from .canonical import CHAIN_ROOT, canonicalize, chain_next, explicit_case_id, rolling_chain, sha32
+from .cases import Assignment, CaseTracker, PendingTool, new_span_id, new_trace_id
+from .config import Workflow
 from .context import Scope
 
 
@@ -32,6 +33,27 @@ class Job:
     nbytes: int = 0
     seq: int = 0
     max_capture_bytes: int = 4 << 20
+    span_id: str | None = None  # assigned when the request is sent, so app code can link to this call
+
+
+@dataclass
+class StepJob:
+    """One finished aelio.step() block, recorded as a manual span."""
+
+    kind: str
+    name: str
+    span_id: str
+    scope: Scope  # snapshot at step start; scope.step_parent is the enclosing step
+    start_wall_ns: int
+    start_mono_ns: int
+    end_mono_ns: int
+    error_type: str | None = None
+    seq: int = 0
+    call_id: str | None = None  # tool steps: the model's tool call this execution answers
+    requested_by: str | None = None  # tool steps: the last LLM call made before the step
+    charge_usd: float | None = None
+    values: dict[str, Any] | None = None  # tool steps: argument values given by the app
+    gate: dict[str, Any] | None = None  # tool steps: the gate's decision, when a policy is loaded
 
 
 @dataclass
@@ -47,12 +69,60 @@ def _wall(job: Job, mono_ns: int) -> int:
 
 
 class Recorder:
-    def __init__(self, *, tracker: CaseTracker, norm: P.Normalizer, service_name: str, environment: str | None, stats: Any) -> None:
+    def __init__(self, *, tracker: CaseTracker, norm: P.Normalizer, service_name: str, environment: str | None, stats: Any,
+                 workflows: tuple[Workflow, ...] = (), tool_values: tuple[tuple[str, tuple[str, ...]], ...] = (),
+                 on_tokens: Any = None) -> None:
         self.tracker = tracker
         self.norm = norm
         self.service_name = service_name
         self.environment = environment
         self.stats = stats
+        self.tool_values = dict(tool_values)
+        self.on_tokens = on_tokens  # (case_key, tokens): feeds the gate's per-case token count
+        # A tool may belong to several workflows: tool -> [(workflow, role), ...].
+        self.tool_workflow: dict[str, list[tuple[str, str]]] = {}
+        for w in workflows:
+            for t in w.tools:
+                role = "terminal" if t == w.terminal else "reply" if t in w.reply else "step"
+                self.tool_workflow.setdefault(t, []).append((w.name, role))
+
+    def _values(self, tool: str, raw: Any) -> str | None:
+        """Allowlisted argument fields as canonical JSON: numbers, booleans and redacted strings up to 256 chars."""
+        fields = self.tool_values.get(tool)
+        if not fields or not isinstance(raw, dict):
+            return None
+        out: dict[str, Any] = {}
+        for f in fields:
+            v = raw.get(f)
+            if isinstance(v, bool) or (isinstance(v, (int, float)) and v == v and v not in (float("inf"), float("-inf"))):
+                out[f] = v
+            elif isinstance(v, str):
+                out[f] = self.norm.r.text(v)[0][:256]
+        return canonicalize(out) if out else None
+
+    def _call_args(self, msg: P.Content | None, call_id: str) -> Any:
+        if msg is None:
+            return None
+        try:
+            for part in json.loads(msg.body)["parts"]:
+                if part.get("type") == "tool_call" and part.get("id") == call_id:
+                    return json.loads(part["args"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        return None
+
+    def _workflow_attrs(self, a: dict[str, Any], tool_name: str | None, scope_workflow: str | None, failed: bool, observed: bool = True) -> None:
+        """Pick the tool's workflow: the enclosing aelio.workflow() scope if the tool belongs to it, else the tool's only
+        workflow. A shared tool outside a matching scope is ambiguous and gets no role; the backend can resolve it from
+        the aelio.workflows resource attribute. Otherwise the scope (if any) names the feature."""
+        cands = self.tool_workflow.get(tool_name, []) if tool_name else []
+        declared = next((c for c in cands if c[0] == scope_workflow), None) or (cands[0] if len(cands) == 1 else None)
+        if declared:
+            a["aelio.workflow.name"], a["aelio.workflow.role"] = declared
+            if declared[1] == "terminal":
+                a["aelio.workflow.outcome"] = "not_observed" if not observed else "failed" if failed else "delivered"
+        elif scope_workflow:
+            a["aelio.workflow.name"] = scope_workflow
 
     # -- parse ---------------------------------------------------------------
     def _parse_response(self, job: Job, pr: P.ParsedRequest) -> P.ParsedResponse:
@@ -189,7 +259,7 @@ class Recorder:
             if convo[i].role == "assistant":
                 parent = chain[i]
                 break
-        span_id = new_span_id()
+        span_id = job.span_id or new_span_id()
         end_mono = job.end_mono_ns or job.start_mono_ns
         start_ns, end_ns = job.start_wall_ns, _wall(job, end_mono)
 
@@ -220,10 +290,17 @@ class Recorder:
             a["aelio.case.key"] = scope.case_key
         if scope.session_id:
             a["aelio.session.id"] = scope.session_id
+        if scope.user_hash:
+            a["aelio.user.hash"] = scope.user_hash
         if scope.prompt_id:
             a["aelio.prompt.id"] = scope.prompt_id
         if scope.prompt_version:
             a["aelio.prompt.version"] = scope.prompt_version
+        if scope.step_parent:
+            a["aelio.step.parent"] = scope.step_parent
+            self.tracker.note_step_case(scope.step_parent, assign, scope.case_key if assign.source == "explicit" else None)
+        if scope.workflow:
+            a["aelio.workflow.name"] = scope.workflow
         if resp.partial:
             a["aelio.capture.reason"] = resp.reason or "missing_terminal"
         if job.status is not None:
@@ -237,6 +314,7 @@ class Recorder:
             ("aelio.llm.response.model", resp.response_model),
             ("aelio.llm.response.id", resp.response_id),
             ("aelio.llm.response.status", resp.status),
+            ("aelio.llm.response.service_tier", resp.service_tier),
         ):
             if v is not None:
                 a[key] = v
@@ -259,6 +337,8 @@ class Recorder:
                 a["aelio.llm.finish_reason.raw"] = resp.finish_raw
             if resp.tool_call_count is not None:
                 a["aelio.llm.tool_calls.count"] = resp.tool_call_count
+            if resp.builtin_calls:
+                a["aelio.llm.builtin_tool_calls"] = canonicalize(resp.builtin_calls)
             if resp.usage is not None and resp.usage_raw is not None:
                 a["aelio.usage.status"] = "reported"
                 a["aelio.usage.raw"] = resp.usage_raw
@@ -302,11 +382,17 @@ class Recorder:
 
         if success:
             self.tracker.register_success(scope=scope_key, case_id=assign.case_id, fingerprint=fingerprint, chain_selves=match_selves, response_id=resp.response_id)
+            if self.on_tokens and assign.source == "explicit" and resp.usage:
+                n = sum(resp.usage.get(k, 0) for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"))
+                if n:
+                    self.on_tokens(scope.case_key, n)
             for call_id, name, msg_hash in resp.tool_calls:
+                vals = self._values(name, self._call_args(contents.get(msg_hash), call_id)) if name in self.tool_values else None
                 self.tracker.add_pending(
                     PendingTool(
                         assign.case_id, span_id, call_id, name, msg_hash, max(end_ns, start_ns),
                         assign.source, float(assign.confidence), scope.case_key if assign.source == "explicit" else None,
+                        scope.workflow, scope.user_hash, vals,
                     )
                 )
         elif resp.failed:
@@ -330,6 +416,10 @@ class Recorder:
         }
         if tool.case_key:
             a["aelio.case.key"] = tool.case_key
+        if tool.user_hash:
+            a["aelio.user.hash"] = tool.user_hash
+        if tool.values:
+            a["aelio.tool.values"] = tool.values
         status = "UNSET"
         if result_hash is not None:
             a["aelio.tool.result.status"] = "observed"
@@ -342,6 +432,7 @@ class Recorder:
         else:
             a["aelio.tool.result.status"] = "not_observed"
             a["aelio.tool.result.reason"] = reason or "ttl_expired"
+        self._workflow_attrs(a, tool.name, tool.workflow, failed=status == "ERROR", observed=result_hash is not None)
         return {
             "trace_id": tool.case_id,
             "span_id": new_span_id(),
@@ -354,6 +445,79 @@ class Recorder:
             "status_message": a.get("error.type", ""),
             "attributes": a,
         }
+
+    def record_step(self, job: StepJob) -> Envelope:
+        scope = job.scope
+        case_key: str | None = None
+        if scope.case_key:
+            assign = Assignment(explicit_case_id(scope.case_key, self.environment, self.service_name), "explicit", 1.0)
+            case_key = scope.case_key
+        else:
+            # A step joins the case of the first span recorded inside it; a step with none starts its own case.
+            inner = self.tracker.take_step_case(job.span_id)
+            assign, case_key = inner if inner else (Assignment(new_trace_id(), "new", 1.0), None)
+        if scope.step_parent:
+            self.tracker.note_step_case(scope.step_parent, assign, case_key)
+        a: dict[str, Any] = {
+            "aelio.span.kind": job.kind,
+            "aelio.capture.layer": "manual",
+            "aelio.timing.source": "measured",
+            "aelio.case.id": assign.case_id,
+            "aelio.case.source": assign.source,
+            "aelio.case.confidence": float(assign.confidence),
+            "aelio.capture.partial": False,
+        }
+        if case_key and assign.source == "explicit":
+            a["aelio.case.key"] = case_key
+        if scope.session_id:
+            a["aelio.session.id"] = scope.session_id
+        if scope.user_hash:
+            a["aelio.user.hash"] = scope.user_hash
+        if job.kind == "tool":
+            a["aelio.tool.name"] = job.name
+            if job.call_id:
+                a["aelio.tool.call_id"] = job.call_id
+            if job.requested_by:
+                a["aelio.tool.requested_by"] = job.requested_by
+        else:
+            a["aelio.step.name"] = job.name
+        if scope.step_parent:
+            a["aelio.step.parent"] = scope.step_parent
+        if job.charge_usd is not None:
+            a["aelio.step.charge_usd"] = float(job.charge_usd)
+        if job.kind == "tool":
+            vals = self._values(job.name, job.values)
+            if vals:
+                a["aelio.tool.values"] = vals
+            if job.gate:
+                g = job.gate
+                a["aelio.gate.decision"] = g["decision"]
+                a["aelio.gate.policy_version"] = g["policy_version"]
+                a["aelio.gate.latency_us"] = g["latency_us"]
+                a["aelio.gate.violations"] = canonicalize(g["violations"])
+                if g["rule_id"]:
+                    a["aelio.gate.rule_id"] = g["rule_id"]
+                if g["unscoped"]:
+                    a["aelio.gate.unscoped"] = True
+        status = "UNSET"
+        if job.error_type is not None:
+            status = "ERROR"
+            a["error.type"] = job.error_type
+        self._workflow_attrs(a, job.name if job.kind == "tool" else None, scope.workflow, failed=status == "ERROR")
+        start = job.start_wall_ns
+        span = {
+            "trace_id": assign.case_id,
+            "span_id": job.span_id,
+            "parent_span_id": "",
+            "name": f"{job.kind} {job.name}",
+            "kind": 1,
+            "start_ns": start,
+            "end_ns": start + max(0, job.end_mono_ns - job.start_mono_ns),
+            "status": status,
+            "status_message": a.get("error.type", ""),
+            "attributes": a,
+        }
+        return Envelope(seq=job.seq, spans=[span])
 
     def expired(self, tools: list[tuple[PendingTool, str]], now_wall_ns: int, seq: int) -> Envelope:
         env = Envelope(seq=seq)
