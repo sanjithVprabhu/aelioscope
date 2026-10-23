@@ -22,6 +22,9 @@ Use nonzero random 16-byte trace IDs and nonzero random 8-byte span IDs, lowerca
 | `aelio.sdk.language` | string | `python` or `javascript` |
 | `aelio.content.capture` | bool | Required; false means content references are intentionally unresolved |
 | `aelio.redaction.policy` | string | Required stable policy identifier; custom policies supply versioned identity |
+| `aelio.sdk.gate` | bool | `true` when a policy file is loaded and the gate runs in the request path (enforcement tier L6). Absent otherwise |
+| `aelio.workflows` | JSON string | Canonical `{"workflows":[{name, terminal, tools}]}` as declared at init, so the backend knows every feature and can resolve shared tools. Absent when none are declared |
+| `aelio.sampling.rate` | number | Fraction of supported calls recorded, 0–1. The SDKs have no sampler and always send `1` (unsampled). Absent means unreported (older SDKs) |
 
 Do not add arbitrary user-controlled resource keys. Production tenant identity comes from authenticated ingestion, not an SDK-supplied tenant assertion.
 
@@ -29,20 +32,26 @@ Do not add arbitrary user-controlled resource keys. Production tenant identity c
 
 | Attribute | Type | Rule |
 |---|---|---|
-| `aelio.span.kind` | enum | `llm` or `tool` in this release; reserved: agent, handoff, retrieval, embedding, guardrail, chain |
-| `aelio.capture.layer` | enum | `wire` in this release; reserved: framework, manual |
-| `aelio.timing.source` | enum | `measured` for LLM; `reconstructed` for wire tools |
+| `aelio.span.kind` | enum | `llm`, `tool`, `agent`, `handoff`, `retrieval`, `embedding`, `guardrail`, `chain`, `turn`, `reply`. Wire spans are `llm` or `tool`; manual spans are any kind except `llm`. `turn` wraps the handling of one user message (its start is when the message arrived); `reply` wraps delivering something to the user |
+| `aelio.capture.layer` | enum | `wire` (observed provider traffic) or `manual` (an app-declared step); reserved: framework |
+| `aelio.timing.source` | enum | `measured` for LLM and manual spans; `reconstructed` for wire tools |
 | `aelio.case.id` | string | Required nonzero 32 lowercase hex, equals trace ID |
 | `aelio.case.source` | enum | explicit, prefix_chain, response_chain, retry, new, unmatched_continuation, ambiguous |
 | `aelio.case.confidence` | finite number | Required between 0 and 1; heuristic score, not calibrated probability |
 | `aelio.case.key` | string | Optional opaque explicit key only; rejected by scope API if default secret/PII detector matches |
 | `aelio.session.id` | string | Optional opaque scope metadata; never implies case by itself |
-| `aelio.user.hash` | string | Reserved; no automatic user inference |
+| `aelio.user.hash` | string | `u_` + 32 hex: the first 128 bits of HMAC-SHA256(`user_hash_key`, `"aelio.user.v1:" + user id`), set inside `aelio.user(id)` / `withUser(id, fn)`. The key is required (`user_hash_key` / `userHashKey` / `AELIO_USER_HASH_KEY`, at least 16 characters), so ids such as phone numbers cannot be recovered by guessing; the raw id never leaves the process. Same key and id give the same hash in both SDKs. No automatic user inference |
 | `aelio.capture.partial` | bool | Required; capture completeness, not provider generation outcome |
 | `aelio.capture.reason` | enum | Present when partial: cancelled, transport, missing_terminal, limit, parse_error, unsupported_body |
 | `server.address` | string | Hostname only, when known; tool spans may omit |
 | `http.response.status_code` | integer | Known HTTP status only; absent on connection errors and tool spans |
 | `error.type` | string | Safe error class/code only; required for OTel ERROR |
+| `aelio.step.name` | string | Manual spans other than `tool`: the step's opaque name. Not allowed on wire spans; manual tools use `aelio.tool.name` |
+| `aelio.step.parent` | span ID hex | The enclosing manual step's span ID, on any span recorded inside it |
+| `aelio.step.charge_usd` | number ≥ 0 | Manual spans only: what the step itself cost in US dollars, as reported by the app (`step.charge(usd)`), e.g. a paid API or GPU job. A reported fact, not a derived cost; LLM token cost is still computed after ingest |
+| `aelio.workflow.name` | string | The feature this span belongs to: the declared workflow owning the tool, else the enclosing workflow scope |
+| `aelio.workflow.role` | enum | Tool spans whose tool is declared in a workflow: `terminal`, `reply` (listed in the workflow's optional `reply` tools), or `step` |
+| `aelio.workflow.outcome` | enum | Exactly on terminal tools: `delivered`, `failed` (exactly when the span is ERROR) or `not_observed` (wire result never seen) |
 
 Start/end timestamps are integer nanoseconds; end must be >= start. Successful LLM attempts use OTel UNSET, failures ERROR. Provider `response.failed` and HTTP errors are failures even if an SSE HTTP status was 200. Incomplete generation caused by a length limit need not be ERROR. An unobserved tool result is UNSET, not known failure.
 
@@ -58,6 +67,8 @@ Reject attributes beginning `aelio.cost`, `aelio.outcome`, `aelio.variant`, `ael
 | `llm.response.model`, `llm.response.id` | string | Optional observed values |
 | `llm.request.previous_response_id` | string | Optional request value |
 | `llm.request.stream` | bool | Required |
+| `llm.response.service_tier` | string | Pricing tier the provider applied: OpenAI's top-level `service_tier` (default, flex, priority, scale), Anthropic's `usage.service_tier` (standard, priority, batch) |
+| `llm.builtin_tool_calls` | JSON string | Canonical `{tool: count}` of provider-run tools in the response (OpenAI Responses `*_call` items other than client-executed ones; Anthropic `server_tool_use` by name, `mcp_tool_use` as `mcp`). Counted from the response, so present even with content capture off |
 | `llm.request.temperature`, `llm.request.top_p` | finite number | Optional observed values |
 | `llm.request.max_tokens` | nonnegative integer | Optional normalized request limit |
 | `llm.request.tool_choice` | string | auto, none, required, or function:name; preserve unsupported value only as safe enum `other` |
@@ -81,9 +92,32 @@ Reject attributes beginning `aelio.cost`, `aelio.outcome`, `aelio.variant`, `ael
 
 TTFT is first observable output, not tokenizer-level measurement. Empty role announcements, pings, metadata and usage-only chunks do not set TTFT. A stream with no output delta omits it. Do not force usage reporting by editing customer requests.
 
+## Manual steps and workflows
+
+The wire layer only sees provider calls. Apps declare everything else with a step: `with aelio.step(kind, name)` in Python, `withStep(kind, name, fn)` in Node. A step is one manual span with measured timing. It is ERROR with `error.type` = the exception name when the block raises, or the value passed to `fail()`. Spans recorded inside a step carry `aelio.step.parent`. A step takes its case from an explicit case key; otherwise from the first span recorded inside it; otherwise it starts a new case.
+
+A workflow is a feature: `init(workflows=[{name, tools, terminal, reply?}])`; `reply` lists the tools that deliver something to the user. `terminal` is one of its tools, and a tool may belong to several workflows. A tool span (model-called on the wire, or app-run as a manual `tool` step) is attributed to the enclosing `aelio.workflow(name)` scope when the tool belongs to that workflow, otherwise to the tool's only workflow, and then carries the workflow name and role. A shared tool outside a matching scope is ambiguous: it carries no role or outcome, and the backend resolves it from `aelio.workflows` and the rest of the case. The terminal tool's span also carries `aelio.workflow.outcome`: what was observed about its delivery. A case is resolved when it contains a terminal span with outcome `delivered`; that case-level judgement stays a backend derivation (`aelio.outcome*` remains forbidden). `aelio.workflow(name)` / `withWorkflow(name, fn)` tags the LLM calls and steps inside with the feature name.
+
+## Policy gate and tool values
+
+`init(policy="policy/constraints.yaml")` (Node `policy`; env `AELIO_POLICY`) loads the declared rules. The file is a strict YAML subset parsed without dependencies: mappings, sequences, scalars, flow lists of scalars and comments; anything else is an error. Schema `version: 1`, `rules: [{id, type, mode (observe | warn | block, default observe), message?, meta?, ...}]` with these types:
+
+| type | fields | checked when | violated when |
+|---|---|---|---|
+| `precedence` | `require`, `before` | `before` is about to run | `require` has not run earlier in the case |
+| `prohibition` | `tool`, `after` | `tool` is about to run | `after` has run earlier in the case |
+| `value` | `tool`, `field`, `op` (`< <= > >= == !=`), `value` or `value_field` | `tool` is about to run with that field | the comparison fails; missing or non-comparable values are not evaluated |
+| `freshness` | `tool`, `source`, `max_age` (with unit: `500ms`, `120s`, `2m`, `1h`) | `tool` is about to run after `source` finished | the last `source` result is older than `max_age` |
+| `repeat_cap` | `tool`, `max` | `tool` is about to run | `tool` already ran `max` times in a row |
+| `cost` | `metric` (`tokens` or `spend`), `max` | any gated tool call | the case's reported tokens exceed `max`. Token counts arrive after each LLM response is processed, so the check can lag one call; `spend` needs prices and is evaluated by the backend only |
+
+The gate runs in the caller's thread when `aelio.step("tool", name, values=...)` / `withStep('tool', name, fn, { values })` starts, against the explicit case's history (`aelio.case(key)`). Without a case key, case-scoped rules are skipped and the span says so (`aelio.gate.unscoped`); value rules still apply. A violated rule in `warn` mode lets the call run and sets `step.warning`; in `block` mode the body never runs, the step raises `aelio.Blocked` (`payload` = `{"error": "blocked_by_policy", "rule_id", "message"}` to return to the model), and the span is ERROR with `error.type = gate_blocked`. The strongest mode among violated rules decides; the first such rule in file order is `aelio.gate.rule_id`. Every manual tool span evaluated by the gate carries `aelio.gate.decision` (allow | warn | block), `aelio.gate.violations` (canonical JSON list of all violated rule ids, observe-mode ones included), `aelio.gate.latency_us`, `aelio.gate.policy_version` (`p_` + 16 hex of SHA-256 over the canonical policy), and `aelio.gate.rule_id` exactly when it warned or blocked. The file is re-read when it changes (checked at most once a second); an invalid edit keeps the last valid policy and counts an internal error. Model-called tools whose execution is not wrapped in a tool step are not gated: the SDK never edits provider traffic. Both SDKs must match `contracts/fixtures/policy/*.json` exactly.
+
+`init(tool_values={"issue_refund": ["amount", "currency"]})` (Node `toolValues`) names the argument fields copied into `aelio.tool.values` (canonical JSON). For model-called tools they are read from the call's arguments, so they are present even with content capture off; for app-run tools they come from `values=` / `step.values(...)`. Only numbers, booleans and redacted strings up to 256 characters are kept, and nothing outside the allowlist is exported. The gate sees every value the app passes.
+
 ## Tool attributes
 
-All tool spans require `aelio.tool.name`, `aelio.tool.call_id`, `aelio.tool.call.message` (content hash), and `aelio.tool.requested_by` (requesting LLM span's 16-hex ID).
+Wire tool spans require `aelio.tool.name`, `aelio.tool.call_id`, `aelio.tool.call.message` (content hash), and `aelio.tool.requested_by` (requesting LLM span's 16-hex ID). Manual tool spans require only `aelio.tool.name`. They may carry `aelio.tool.call_id`, when the app passes the model's tool call id (`step("tool", name, call_id=...)`), so the backend merges the execution record with the wire tool span instead of counting two tools. They may also carry `aelio.tool.requested_by`: the SDK assigns each LLM span's ID when the request is sent and links a tool step to the last LLM call made before it in the same context (Python context; Node: inside an aelio scope). The result fields stay wire-only (`"layer": "wire"` in the registry).
 
 `aelio.tool.result.status` is required: `observed` or `not_observed`.
 

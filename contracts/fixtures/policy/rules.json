@@ -1,0 +1,448 @@
+{
+ "note": "constraints.yaml validation and gate decisions; both SDKs must match exactly.",
+ "policy_yaml": "version: 1\nrules:\n  - id: R-01\n    type: precedence\n    require: verify_eligibility\n    before: issue_refund\n    mode: block\n    message: Verify eligibility before refunding.\n  - id: R-02\n    type: prohibition\n    tool: issue_refund\n    after: close_ticket\n    mode: warn\n  - id: R-03\n    type: value\n    tool: issue_refund\n    field: amount\n    op: \"<=\"\n    value: 500\n    mode: block\n  - id: R-05\n    type: value\n    tool: issue_refund\n    field: amount\n    op: \"<=\"\n    value_field: order_total\n  - id: R-04\n    type: freshness\n    tool: send_reply\n    source: check_shipping\n    max_age: 120s\n    mode: warn\n  - id: C-01\n    type: cost\n    metric: tokens\n    max: 40000\n  - id: C-02\n    type: repeat_cap\n    tool: search_kb\n    max: 2\n    mode: warn\n  - id: C-03\n    type: cost\n    metric: spend\n    max: 0.5\n    mode: block\n",
+ "policy_version": "p_390ff3b3e67ba395",
+ "statements": {
+  "R-01": "verify_eligibility must run before issue_refund",
+  "R-02": "issue_refund must never run after close_ticket",
+  "R-03": "issue_refund.amount must be <= 500",
+  "R-05": "issue_refund.amount must be <= order_total",
+  "R-04": "check_shipping result must be at most 120s old when send_reply runs",
+  "C-01": "at most 40000 tokens per case",
+  "C-02": "search_kb at most 2 times in a row",
+  "C-03": "at most 0.5 spend per case"
+ },
+ "errors": [
+  {
+   "name": "wrong_version",
+   "yaml": "version: 2\nrules: []\n",
+   "error": "policy must be a mapping with version: 1 and rules"
+  },
+  {
+   "name": "unknown_type",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: magic\n",
+   "error": "rule X: type must be one of precedence, prohibition, value, freshness, repeat_cap, cost"
+  },
+  {
+   "name": "missing_field",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: precedence\n    require: a\n",
+   "error": "rule X: missing before"
+  },
+  {
+   "name": "unknown_field",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: repeat_cap\n    tool: a\n    max: 2\n    limit: 3\n",
+   "error": "rule X: unknown field limit"
+  },
+  {
+   "name": "bad_mode",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: repeat_cap\n    tool: a\n    max: 2\n    mode: enforce\n",
+   "error": "rule X: mode must be observe, warn or block"
+  },
+  {
+   "name": "duration_without_unit",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: freshness\n    tool: a\n    source: b\n    max_age: 120\n",
+   "error": "rule X: max_age needs a unit, e.g. 120s, 500ms, 2m"
+  },
+  {
+   "name": "both_value_and_field",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: value\n    tool: a\n    field: f\n    op: \"<\"\n    value: 1\n    value_field: g\n",
+   "error": "rule X: give exactly one of value or value_field"
+  },
+  {
+   "name": "bad_op",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: value\n    tool: a\n    field: f\n    op: \"=~\"\n    value: 1\n",
+   "error": "rule X: op must be one of < <= > >= == !="
+  },
+  {
+   "name": "duplicate_id",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: repeat_cap\n    tool: a\n    max: 2\n  - id: X\n    type: repeat_cap\n    tool: b\n    max: 2\n",
+   "error": "rule X is declared twice"
+  },
+  {
+   "name": "repeat_cap_zero",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: repeat_cap\n    tool: a\n    max: 0\n",
+   "error": "rule X: max must be at least 1"
+  },
+  {
+   "name": "bad_metric",
+   "yaml": "version: 1\nrules:\n  - id: X\n    type: cost\n    metric: dollars\n    max: 1\n",
+   "error": "rule X: metric must be tokens or spend"
+  }
+ ],
+ "gate": [
+  {
+   "name": "precedence_violated_blocks",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 10
+   },
+   "history": [
+    {
+     "tool": "lookup_order",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "block",
+    "rule_id": "R-01",
+    "violations": [
+     "R-01"
+    ],
+    "unscoped": false,
+    "message": "Verify eligibility before refunding."
+   }
+  },
+  {
+   "name": "precedence_satisfied",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 10
+   },
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "prohibition_warns",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 10
+   },
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    },
+    {
+     "tool": "close_ticket",
+     "end_ms": 2000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "warn",
+    "rule_id": "R-02",
+    "violations": [
+     "R-02"
+    ],
+    "unscoped": false,
+    "message": "Policy rule R-02: issue_refund must never run after close_ticket"
+   }
+  },
+  {
+   "name": "value_over_limit_blocks",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 900
+   },
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "block",
+    "rule_id": "R-03",
+    "violations": [
+     "R-03"
+    ],
+    "unscoped": false,
+    "message": "Blocked by policy rule R-03: issue_refund.amount must be <= 500"
+   }
+  },
+  {
+   "name": "value_field_compare_observe",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 90,
+    "order_total": 50
+   },
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [
+     "R-05"
+    ],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "value_missing_field_not_evaluated",
+   "tool": "issue_refund",
+   "values": {},
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "value_wrong_type_not_evaluated",
+   "tool": "issue_refund",
+   "values": {
+    "amount": "lots"
+   },
+   "history": [
+    {
+     "tool": "verify_eligibility",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 5000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "freshness_stale_warns",
+   "tool": "send_reply",
+   "values": {},
+   "history": [
+    {
+     "tool": "check_shipping",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 200000,
+   "tokens": 0,
+   "expect": {
+    "decision": "warn",
+    "rule_id": "R-04",
+    "violations": [
+     "R-04"
+    ],
+    "unscoped": false,
+    "message": "Policy rule R-04: check_shipping result must be at most 120s old when send_reply runs"
+   }
+  },
+  {
+   "name": "freshness_fresh",
+   "tool": "send_reply",
+   "values": {},
+   "history": [
+    {
+     "tool": "check_shipping",
+     "end_ms": 1000
+    }
+   ],
+   "now_ms": 100000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "freshness_source_running",
+   "tool": "send_reply",
+   "values": {},
+   "history": [
+    {
+     "tool": "check_shipping",
+     "end_ms": null
+    }
+   ],
+   "now_ms": 900000,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "repeat_cap_third_in_a_row",
+   "tool": "search_kb",
+   "values": {},
+   "history": [
+    {
+     "tool": "search_kb",
+     "end_ms": 1
+    },
+    {
+     "tool": "search_kb",
+     "end_ms": 2
+    }
+   ],
+   "now_ms": 10,
+   "tokens": 0,
+   "expect": {
+    "decision": "warn",
+    "rule_id": "C-02",
+    "violations": [
+     "C-02"
+    ],
+    "unscoped": false,
+    "message": "Policy rule C-02: search_kb at most 2 times in a row"
+   }
+  },
+  {
+   "name": "repeat_cap_broken_run",
+   "tool": "search_kb",
+   "values": {},
+   "history": [
+    {
+     "tool": "search_kb",
+     "end_ms": 1
+    },
+    {
+     "tool": "lookup_order",
+     "end_ms": 2
+    },
+    {
+     "tool": "search_kb",
+     "end_ms": 3
+    }
+   ],
+   "now_ms": 10,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "cost_tokens_over_observe",
+   "tool": "lookup_order",
+   "values": {},
+   "history": [],
+   "now_ms": 10,
+   "tokens": 40001,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [
+     "C-01"
+    ],
+    "unscoped": false,
+    "message": null
+   }
+  },
+  {
+   "name": "several_rules_strongest_wins",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 900
+   },
+   "history": [
+    {
+     "tool": "close_ticket",
+     "end_ms": 1
+    }
+   ],
+   "now_ms": 10,
+   "tokens": 50000,
+   "expect": {
+    "decision": "block",
+    "rule_id": "R-01",
+    "violations": [
+     "R-01",
+     "R-02",
+     "R-03",
+     "C-01"
+    ],
+    "unscoped": false,
+    "message": "Verify eligibility before refunding."
+   }
+  },
+  {
+   "name": "no_case_unscoped",
+   "tool": "issue_refund",
+   "values": {
+    "amount": 900
+   },
+   "history": null,
+   "now_ms": 10,
+   "tokens": 0,
+   "expect": {
+    "decision": "block",
+    "rule_id": "R-03",
+    "violations": [
+     "R-03"
+    ],
+    "unscoped": true,
+    "message": "Blocked by policy rule R-03: issue_refund.amount must be <= 500"
+   }
+  },
+  {
+   "name": "no_case_no_case_rules",
+   "tool": "lookup_order",
+   "values": {},
+   "history": null,
+   "now_ms": 10,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": true,
+    "message": null
+   }
+  },
+  {
+   "name": "tool_without_rules",
+   "tool": "lookup_order",
+   "values": {},
+   "history": [],
+   "now_ms": 10,
+   "tokens": 0,
+   "expect": {
+    "decision": "allow",
+    "rule_id": null,
+    "violations": [],
+    "unscoped": false,
+    "message": null
+   }
+  }
+ ]
+}

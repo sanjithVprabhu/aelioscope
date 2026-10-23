@@ -26,6 +26,12 @@
     },
     "aelio.redaction.policy": {
      "string": "default-v1"
+    },
+    "aelio.sampling.rate": {
+     "double": 1.0
+    },
+    "aelio.workflows": {
+     "string": "{\"workflows\":[{\"name\":\"book_trip\",\"terminal\":\"issue_ticket\",\"tools\":[\"search_flights\",\"issue_ticket\"]},{\"name\":\"change_trip\",\"terminal\":\"issue_ticket\",\"tools\":[\"find_booking\",\"search_flights\",\"issue_ticket\"]}]}"
     }
    }
   ],
@@ -106,6 +112,15 @@
      "aelio.case.chain.self": {
       "string": "h_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
      },
+     "aelio.llm.response.service_tier": {
+      "string": "default"
+     },
+     "aelio.user.hash": {
+      "string": "u_77777777777777777777777777777777"
+     },
+     "aelio.llm.builtin_tool_calls": {
+      "string": "{\"web_search\":1}"
+     },
      "aelio.usage.status": {
       "string": "reported"
      },
@@ -166,6 +181,113 @@
      },
      "aelio.tool.result.message": {
       "string": "c_ffffffffffffffffffffffffffffffff"
+     }
+    }
+   },
+   {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "2222222222222222",
+    "parent_span_id": "",
+    "start_ns": 1790000000600000000,
+    "end_ns": 1790000000700000000,
+    "status": "UNSET",
+    "attributes": {
+     "aelio.span.kind": {
+      "string": "retrieval"
+     },
+     "aelio.capture.layer": {
+      "string": "manual"
+     },
+     "aelio.timing.source": {
+      "string": "measured"
+     },
+     "aelio.case.id": {
+      "string": "4bf92f3577b34da6a3ce929d0e0e4736"
+     },
+     "aelio.case.source": {
+      "string": "new"
+     },
+     "aelio.case.confidence": {
+      "double": 1.0
+     },
+     "aelio.capture.partial": {
+      "bool": false
+     },
+     "aelio.step.name": {
+      "string": "vector_search"
+     },
+     "aelio.workflow.name": {
+      "string": "book_trip"
+     }
+    }
+   },
+   {
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "3333333333333333",
+    "parent_span_id": "",
+    "start_ns": 1790000000610000000,
+    "end_ns": 1790000000690000000,
+    "status": "UNSET",
+    "attributes": {
+     "aelio.span.kind": {
+      "string": "tool"
+     },
+     "aelio.capture.layer": {
+      "string": "manual"
+     },
+     "aelio.timing.source": {
+      "string": "measured"
+     },
+     "aelio.case.id": {
+      "string": "4bf92f3577b34da6a3ce929d0e0e4736"
+     },
+     "aelio.case.source": {
+      "string": "new"
+     },
+     "aelio.case.confidence": {
+      "double": 1.0
+     },
+     "aelio.capture.partial": {
+      "bool": false
+     },
+     "aelio.tool.name": {
+      "string": "issue_ticket"
+     },
+     "aelio.step.parent": {
+      "string": "2222222222222222"
+     },
+     "aelio.workflow.name": {
+      "string": "book_trip"
+     },
+     "aelio.workflow.role": {
+      "string": "terminal"
+     },
+     "aelio.workflow.outcome": {
+      "string": "delivered"
+     },
+     "aelio.tool.call_id": {
+      "string": "call_ticket"
+     },
+     "aelio.tool.requested_by": {
+      "string": "00f067aa0ba902b7"
+     },
+     "aelio.step.charge_usd": {
+      "double": 0.004
+     },
+     "aelio.tool.values": {
+      "string": "{\"amount\":212.4,\"currency\":\"USD\"}"
+     },
+     "aelio.gate.decision": {
+      "string": "allow"
+     },
+     "aelio.gate.violations": {
+      "string": "[\"C-01\"]"
+     },
+     "aelio.gate.latency_us": {
+      "int": 12
+     },
+     "aelio.gate.policy_version": {
+      "string": "p_390ff3b3e67ba395"
      }
     }
    }
@@ -563,7 +685,7 @@
    "field": "aelio.llm.input.messages"
   },
   {
-   "name": "reserved_user_hash",
+   "name": "bad_user_hash",
    "target": "span",
    "index": 0,
    "op": "set",
@@ -572,9 +694,105 @@
     "aelio.user.hash"
    ],
    "value": {
-    "string": "u"
+    "string": "jane@example.com"
    },
    "field": "aelio.user.hash"
+  },
+  {
+   "name": "bad_workflow_role",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.role"
+   ],
+   "value": {
+    "string": "closer"
+   },
+   "field": "aelio.workflow.role"
+  },
+  {
+   "name": "gate_block_without_error",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.gate.decision"
+   ],
+   "value": {
+    "string": "block"
+   },
+   "field": "aelio.gate"
+  },
+  {
+   "name": "gate_rule_id_on_allow",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.gate.rule_id"
+   ],
+   "value": {
+    "string": "R-01"
+   },
+   "field": "aelio.gate.rule_id"
+  },
+  {
+   "name": "gate_fields_without_decision",
+   "target": "span",
+   "index": 3,
+   "op": "delete",
+   "path": [
+    "attributes",
+    "aelio.gate.decision"
+   ],
+   "value": null,
+   "field": "aelio.gate.decision"
+  },
+  {
+   "name": "gate_decision_on_wire_tool",
+   "target": "span",
+   "index": 1,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.gate.decision"
+   ],
+   "value": {
+    "string": "allow"
+   },
+   "field": "aelio.gate.decision"
+  },
+  {
+   "name": "bad_gate_decision",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.gate.decision"
+   ],
+   "value": {
+    "string": "deny"
+   },
+   "field": "aelio.gate.decision"
+  },
+  {
+   "name": "noncanonical_tool_values",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.tool.values"
+   ],
+   "value": {
+    "string": "{ \"amount\": 1 }"
+   },
+   "field": "aelio.tool.values"
   },
   {
    "name": "tool_field_on_llm",
@@ -697,6 +915,250 @@
     "int": 200
    },
    "field": "http.response.status_code"
+  },
+  {
+   "name": "step_name_on_wire_span",
+   "target": "span",
+   "index": 1,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.step.name"
+   ],
+   "value": {
+    "string": "x"
+   },
+   "field": "aelio.step.name"
+  },
+  {
+   "name": "wire_terminal_without_outcome",
+   "target": "span",
+   "index": 1,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.role"
+   ],
+   "value": {
+    "string": "terminal"
+   },
+   "field": "aelio.workflow"
+  },
+  {
+   "name": "manual_step_without_name",
+   "target": "span",
+   "index": 2,
+   "op": "delete",
+   "path": [
+    "attributes",
+    "aelio.step.name"
+   ],
+   "value": null,
+   "field": "aelio.step.name"
+  },
+  {
+   "name": "manual_reconstructed_timing",
+   "target": "span",
+   "index": 2,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.timing.source"
+   ],
+   "value": {
+    "string": "reconstructed"
+   },
+   "field": "aelio.timing.source"
+  },
+  {
+   "name": "workflow_role_on_non_tool",
+   "target": "span",
+   "index": 2,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.role"
+   ],
+   "value": {
+    "string": "step"
+   },
+   "field": "aelio.workflow.role"
+  },
+  {
+   "name": "unknown_span_kind",
+   "target": "span",
+   "index": 2,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.span.kind"
+   ],
+   "value": {
+    "string": "planner"
+   },
+   "field": "aelio.span.kind"
+  },
+  {
+   "name": "manual_tool_with_wire_field",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.tool.call.message"
+   ],
+   "value": {
+    "string": "c_cccccccccccccccccccccccccccccccc"
+   },
+   "field": "aelio.tool.call.message"
+  },
+  {
+   "name": "wire_tool_without_call_id",
+   "target": "span",
+   "index": 1,
+   "op": "delete",
+   "path": [
+    "attributes",
+    "aelio.tool.call_id"
+   ],
+   "value": null,
+   "field": "aelio.tool.call_id"
+  },
+  {
+   "name": "charge_on_wire_span",
+   "target": "span",
+   "index": 1,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.step.charge_usd"
+   ],
+   "value": {
+    "double": 0.01
+   },
+   "field": "aelio.step.charge_usd"
+  },
+  {
+   "name": "negative_charge",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.step.charge_usd"
+   ],
+   "value": {
+    "double": -0.5
+   },
+   "field": "aelio.step.charge_usd"
+  },
+  {
+   "name": "noncanonical_builtin_calls",
+   "target": "span",
+   "index": 0,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.llm.builtin_tool_calls"
+   ],
+   "value": {
+    "string": "{ \"web_search\": 1 }"
+   },
+   "field": "aelio.llm.builtin_tool_calls"
+  },
+  {
+   "name": "terminal_without_outcome",
+   "target": "span",
+   "index": 3,
+   "op": "delete",
+   "path": [
+    "attributes",
+    "aelio.workflow.outcome"
+   ],
+   "value": null,
+   "field": "aelio.workflow.outcome"
+  },
+  {
+   "name": "outcome_on_non_terminal",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.role"
+   ],
+   "value": {
+    "string": "step"
+   },
+   "field": "aelio.workflow.outcome"
+  },
+  {
+   "name": "failed_outcome_without_error",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.outcome"
+   ],
+   "value": {
+    "string": "failed"
+   },
+   "field": "aelio.workflow.outcome"
+  },
+  {
+   "name": "manual_outcome_not_observed",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.outcome"
+   ],
+   "value": {
+    "string": "not_observed"
+   },
+   "field": "aelio.workflow.outcome"
+  },
+  {
+   "name": "workflow_role_without_name",
+   "target": "span",
+   "index": 3,
+   "op": "delete",
+   "path": [
+    "attributes",
+    "aelio.workflow.name"
+   ],
+   "value": null,
+   "field": "aelio.workflow.name"
+  },
+  {
+   "name": "bad_step_parent",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.step.parent"
+   ],
+   "value": {
+    "string": "xyz"
+   },
+   "field": "aelio.step.parent"
+  },
+  {
+   "name": "bad_workflow_outcome",
+   "target": "span",
+   "index": 3,
+   "op": "set",
+   "path": [
+    "attributes",
+    "aelio.workflow.outcome"
+   ],
+   "value": {
+    "string": "resolved"
+   },
+   "field": "aelio.workflow.outcome"
   },
   {
    "name": "noncanonical_body",
@@ -989,6 +1451,45 @@
     "string": "other"
    },
    "field": "aelio.sdk.name"
+  },
+  {
+   "name": "sampling_rate_above_one",
+   "target": "resource",
+   "index": 0,
+   "op": "set",
+   "path": [
+    "aelio.sampling.rate"
+   ],
+   "value": {
+    "double": 1.5
+   },
+   "field": "aelio.sampling.rate"
+  },
+  {
+   "name": "noncanonical_workflows",
+   "target": "resource",
+   "index": 0,
+   "op": "set",
+   "path": [
+    "aelio.workflows"
+   ],
+   "value": {
+    "string": "{ \"workflows\": [] }"
+   },
+   "field": "aelio.workflows"
+  },
+  {
+   "name": "gate_flag_not_bool",
+   "target": "resource",
+   "index": 0,
+   "op": "set",
+   "path": [
+    "aelio.sdk.gate"
+   ],
+   "value": {
+    "string": "yes"
+   },
+   "field": "aelio.sdk.gate"
   }
  ]
 }

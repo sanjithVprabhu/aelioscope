@@ -1,18 +1,19 @@
 {
   "schema_version": "0.2",
-  "description": "Executable Aelio 0.2 field registry. Docs/agent/04-wire-contract.md explains it; Python, Node and the collector load this file. Types: string, bool, int (OTLP int, never bool), number (finite int or double), content_hash, content_hash_array, chain_hash, chain_hash_array, span_id_hex, case_id, json_string.",
+  "description": "Executable Aelio 0.2 field registry. Docs/agent/04-wire-contract.md explains it; Python, Node and the collector load this file. Types: string, bool, int (OTLP int, never bool), number (finite int or double), content_hash, content_hash_array, chain_hash, chain_hash_array, span_id_hex, case_id, json_string. A field with \"layer\" is allowed only on spans of that aelio.capture.layer, and its \"required\" applies only there. \"required_on\" makes a field required on spans of that layer and optional on the others. \"pattern\" names a pattern the string value must match.",
   "patterns": {
     "content_hash": "^c_[0-9a-f]{32}$",
     "chain_hash": "^h_[0-9a-f]{32}$",
     "media_ref": "^r_[0-9a-f]{32}$",
     "trace_id": "^[0-9a-f]{32}$",
-    "span_id": "^[0-9a-f]{16}$"
+    "span_id": "^[0-9a-f]{16}$",
+    "user_hash": "^u_[0-9a-f]{32}$"
   },
   "forbidden_prefixes": ["aelio.cost", "aelio.outcome", "aelio.variant", "aelio.intent", "aelio.terminal"],
   "enums": {
-    "span_kind": ["llm", "tool"],
-    "span_kind_reserved": ["agent", "handoff", "retrieval", "embedding", "guardrail", "chain"],
-    "capture_layer": ["wire"],
+    "span_kind": ["llm", "tool", "agent", "handoff", "retrieval", "embedding", "guardrail", "chain", "turn", "reply"],
+    "manual_span_kind": ["tool", "agent", "handoff", "retrieval", "embedding", "guardrail", "chain", "turn", "reply"],
+    "capture_layer": ["wire", "manual"],
     "timing_source": ["measured", "reconstructed"],
     "case_source": ["explicit", "prefix_chain", "response_chain", "retry", "new", "unmatched_continuation", "ambiguous"],
     "capture_reason": ["cancelled", "transport", "missing_terminal", "limit", "parse_error", "unsupported_body"],
@@ -27,7 +28,10 @@
     "sdk_name": ["aelio-python", "aelio-node"],
     "sdk_language": ["python", "javascript"],
     "message_role": ["system", "user", "assistant", "tool"],
-    "part_type": ["text", "tool_call", "tool_result", "image", "reasoning", "other"]
+    "part_type": ["text", "tool_call", "tool_result", "image", "reasoning", "other"],
+    "workflow_role": ["step", "reply", "terminal"],
+    "gate_decision": ["allow", "warn", "block"],
+    "workflow_outcome": ["delivered", "failed", "not_observed"]
   },
   "resource": {
     "service.name": {"type": "string", "required": true},
@@ -39,7 +43,10 @@
     "aelio.sdk.version": {"type": "string", "required": true},
     "aelio.sdk.language": {"type": "string", "required": true, "enum": "sdk_language"},
     "aelio.content.capture": {"type": "bool", "required": true},
-    "aelio.redaction.policy": {"type": "string", "required": true}
+    "aelio.redaction.policy": {"type": "string", "required": true},
+    "aelio.sampling.rate": {"type": "number", "min": 0, "max": 1},
+    "aelio.workflows": {"type": "json_string"},
+    "aelio.sdk.gate": {"type": "bool"}
   },
   "span_common": {
     "aelio.span.kind": {"type": "string", "required": true, "enum": "span_kind"},
@@ -50,12 +57,18 @@
     "aelio.case.confidence": {"type": "number", "required": true, "min": 0, "max": 1},
     "aelio.case.key": {"type": "string"},
     "aelio.session.id": {"type": "string"},
-    "aelio.user.hash": {"type": "string", "reserved": true},
+    "aelio.user.hash": {"type": "string", "pattern": "user_hash"},
     "aelio.capture.partial": {"type": "bool", "required": true},
     "aelio.capture.reason": {"type": "string", "enum": "capture_reason"},
     "server.address": {"type": "string"},
     "http.response.status_code": {"type": "int", "min": 100, "max": 599},
-    "error.type": {"type": "string"}
+    "error.type": {"type": "string"},
+    "aelio.step.name": {"type": "string", "layer": "manual"},
+    "aelio.step.parent": {"type": "span_id_hex"},
+    "aelio.step.charge_usd": {"type": "number", "min": 0, "layer": "manual"},
+    "aelio.workflow.name": {"type": "string"},
+    "aelio.workflow.role": {"type": "string", "enum": "workflow_role"},
+    "aelio.workflow.outcome": {"type": "string", "enum": "workflow_outcome"}
   },
   "llm": {
     "aelio.llm.provider": {"type": "string", "required": true, "enum": "llm_provider"},
@@ -76,6 +89,8 @@
     "aelio.llm.finish_reason": {"type": "string", "enum": "finish_reason"},
     "aelio.llm.finish_reason.raw": {"type": "string"},
     "aelio.llm.response.status": {"type": "string"},
+    "aelio.llm.response.service_tier": {"type": "string"},
+    "aelio.llm.builtin_tool_calls": {"type": "json_string"},
     "aelio.llm.ttft_ms": {"type": "number", "min": 0},
     "aelio.llm.retry.attempt": {"type": "int", "min": 0},
     "aelio.llm.retry.source": {"type": "string", "enum": "retry_source"},
@@ -94,13 +109,20 @@
   },
   "tool": {
     "aelio.tool.name": {"type": "string", "required": true},
-    "aelio.tool.call_id": {"type": "string", "required": true},
-    "aelio.tool.call.message": {"type": "content_hash", "required": true},
-    "aelio.tool.requested_by": {"type": "span_id_hex", "required": true},
-    "aelio.tool.result.status": {"type": "string", "required": true, "enum": "tool_result_status"},
-    "aelio.tool.result.message": {"type": "content_hash"},
-    "aelio.tool.result.is_error": {"type": "bool"},
-    "aelio.tool.result.reason": {"type": "string", "enum": "tool_result_reason"}
+    "aelio.tool.call_id": {"type": "string", "required_on": "wire"},
+    "aelio.tool.call.message": {"type": "content_hash", "required": true, "layer": "wire"},
+    "aelio.tool.requested_by": {"type": "span_id_hex", "required_on": "wire"},
+    "aelio.tool.result.status": {"type": "string", "required": true, "enum": "tool_result_status", "layer": "wire"},
+    "aelio.tool.result.message": {"type": "content_hash", "layer": "wire"},
+    "aelio.tool.result.is_error": {"type": "bool", "layer": "wire"},
+    "aelio.tool.result.reason": {"type": "string", "enum": "tool_result_reason", "layer": "wire"},
+    "aelio.tool.values": {"type": "json_string"},
+    "aelio.gate.decision": {"type": "string", "enum": "gate_decision", "layer": "manual"},
+    "aelio.gate.rule_id": {"type": "string", "layer": "manual"},
+    "aelio.gate.violations": {"type": "json_string", "layer": "manual"},
+    "aelio.gate.latency_us": {"type": "int", "min": 0, "layer": "manual"},
+    "aelio.gate.policy_version": {"type": "string", "layer": "manual"},
+    "aelio.gate.unscoped": {"type": "bool", "layer": "manual"}
   },
   "content": {
     "event_name": "aelio.content",

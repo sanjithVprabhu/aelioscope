@@ -331,6 +331,7 @@ def _llm_span() -> dict[str, Any]:
             "aelio.llm.input.messages": {"array": [{"string": H("a")}, {"string": H("b")}]}, "aelio.llm.output.messages": {"array": [{"string": H("c")}]},
             "aelio.llm.tool_defs": {"string": H("d")}, "aelio.llm.finish_reason": {"string": "tool_calls"}, "aelio.llm.tool_calls.count": {"int": 2},
             "aelio.case.chain.self": {"string": "h_" + "e" * 32},
+            "aelio.llm.response.service_tier": {"string": "default"}, "aelio.user.hash": {"string": "u_" + "7" * 32}, "aelio.llm.builtin_tool_calls": {"string": canonicalize({"web_search": 1})},
             "aelio.usage.status": {"string": "reported"}, "aelio.usage.input_tokens": {"int": 60}, "aelio.usage.output_tokens": {"int": 20},
             "aelio.usage.raw": {"string": "{\"completion_tokens\":20,\"prompt_tokens\":60}"},
         },
@@ -350,6 +351,37 @@ def _tool_span() -> dict[str, Any]:
     }
 
 
+STEP_SPAN = "2222222222222222"
+
+
+def _manual_step_span() -> dict[str, Any]:
+    """An app-declared retrieval step (capture layer manual) inside a declared workflow."""
+    return {
+        "trace_id": TRACE, "span_id": STEP_SPAN, "parent_span_id": "", "start_ns": 1_790_000_000_600_000_000, "end_ns": 1_790_000_000_700_000_000, "status": "UNSET",
+        "attributes": {
+            "aelio.span.kind": {"string": "retrieval"}, "aelio.capture.layer": {"string": "manual"}, "aelio.timing.source": {"string": "measured"},
+            "aelio.case.id": {"string": TRACE}, "aelio.case.source": {"string": "new"}, "aelio.case.confidence": {"double": 1.0},
+            "aelio.capture.partial": {"bool": False}, "aelio.step.name": {"string": "vector_search"}, "aelio.workflow.name": {"string": "book_trip"},
+        },
+    }
+
+
+def _manual_tool_span() -> dict[str, Any]:
+    """A tool the app ran itself, declared as the terminal tool of its workflow."""
+    return {
+        "trace_id": TRACE, "span_id": "3333333333333333", "parent_span_id": "", "start_ns": 1_790_000_000_610_000_000, "end_ns": 1_790_000_000_690_000_000, "status": "UNSET",
+        "attributes": {
+            "aelio.span.kind": {"string": "tool"}, "aelio.capture.layer": {"string": "manual"}, "aelio.timing.source": {"string": "measured"},
+            "aelio.case.id": {"string": TRACE}, "aelio.case.source": {"string": "new"}, "aelio.case.confidence": {"double": 1.0},
+            "aelio.capture.partial": {"bool": False}, "aelio.tool.name": {"string": "issue_ticket"}, "aelio.step.parent": {"string": STEP_SPAN},
+            "aelio.workflow.name": {"string": "book_trip"}, "aelio.workflow.role": {"string": "terminal"}, "aelio.workflow.outcome": {"string": "delivered"},
+            "aelio.tool.call_id": {"string": "call_ticket"}, "aelio.tool.requested_by": {"string": LLM_SPAN}, "aelio.step.charge_usd": {"double": 0.004},
+            "aelio.tool.values": {"string": canonicalize({"amount": 212.4, "currency": "USD"})}, "aelio.gate.decision": {"string": "allow"},
+            "aelio.gate.violations": {"string": canonicalize(["C-01"])}, "aelio.gate.latency_us": {"int": 12}, "aelio.gate.policy_version": {"string": "p_390ff3b3e67ba395"},
+        },
+    }
+
+
 def _content(body: str, kind: str = "message") -> dict[str, Any]:
     return {"event_name": "aelio.content", "body": {"string": body}, "attributes": {
         "aelio.content.hash": {"string": content_hash(body)}, "aelio.content.kind": {"string": kind}, "aelio.content.redacted": {"bool": False},
@@ -359,7 +391,11 @@ def _content(body: str, kind: str = "message") -> dict[str, Any]:
 RESOURCE = {
     "service.name": {"string": "svc"}, "service.instance.id": {"string": "abc"}, "aelio.schema_version": {"string": "0.2"},
     "aelio.sdk.name": {"string": "aelio-python"}, "aelio.sdk.version": {"string": "0.2.0"}, "aelio.sdk.language": {"string": "python"},
-    "aelio.content.capture": {"bool": True}, "aelio.redaction.policy": {"string": "default-v1"},
+    "aelio.content.capture": {"bool": True}, "aelio.redaction.policy": {"string": "default-v1"}, "aelio.sampling.rate": {"double": 1.0},
+    "aelio.workflows": {"string": canonicalize({"workflows": [
+        {"name": "book_trip", "terminal": "issue_ticket", "tools": ["search_flights", "issue_ticket"]},
+        {"name": "change_trip", "terminal": "issue_ticket", "tools": ["find_booking", "search_flights", "issue_ticket"]},
+    ]})},
 }
 
 
@@ -368,7 +404,7 @@ def envelope_corpus() -> dict[str, Any]:
     defs = canonicalize({"tools": [{"name": "get_weather", "parameters": {"type": "object"}}, {"builtin": True, "name": "web_search"}]})
     valid = {
         "resources": [RESOURCE],
-        "spans": [_llm_span(), _tool_span()],
+        "spans": [_llm_span(), _tool_span(), _manual_step_span(), _manual_tool_span()],
         "contents": [_content(msg), _content(defs, "tool_defs")],
     }
     A = "attributes"
@@ -398,7 +434,14 @@ def envelope_corpus() -> dict[str, Any]:
         ("zero_trace", 0, "set", ["trace_id"], "0" * 32, "trace_id"),
         ("uppercase_span", 0, "set", ["span_id"], "00F067AA0BA902B7", "span_id"),
         ("mixed_array", 0, "set", [A, "aelio.llm.input.messages"], {"array": [{"string": H("a")}, {"int": 1}]}, "aelio.llm.input.messages"),
-        ("reserved_user_hash", 0, "set", [A, "aelio.user.hash"], {"string": "u"}, "aelio.user.hash"),
+        ("bad_user_hash", 0, "set", [A, "aelio.user.hash"], {"string": "jane@example.com"}, "aelio.user.hash"),
+        ("bad_workflow_role", 3, "set", [A, "aelio.workflow.role"], {"string": "closer"}, "aelio.workflow.role"),
+        ("gate_block_without_error", 3, "set", [A, "aelio.gate.decision"], {"string": "block"}, "aelio.gate"),
+        ("gate_rule_id_on_allow", 3, "set", [A, "aelio.gate.rule_id"], {"string": "R-01"}, "aelio.gate.rule_id"),
+        ("gate_fields_without_decision", 3, "delete", [A, "aelio.gate.decision"], None, "aelio.gate.decision"),
+        ("gate_decision_on_wire_tool", 1, "set", [A, "aelio.gate.decision"], {"string": "allow"}, "aelio.gate.decision"),
+        ("bad_gate_decision", 3, "set", [A, "aelio.gate.decision"], {"string": "deny"}, "aelio.gate.decision"),
+        ("noncanonical_tool_values", 3, "set", [A, "aelio.tool.values"], {"string": '{ "amount": 1 }'}, "aelio.tool.values"),
         ("tool_field_on_llm", 0, "set", [A, "aelio.tool.name"], {"string": "x"}, "aelio.tool.name"),
         ("missing_required_model", 0, "delete", [A, "aelio.llm.request.model"], None, "aelio.llm.request.model"),
         ("case_key_not_explicit", 0, "set", [A, "aelio.case.key"], {"string": "k"}, "aelio.case.key"),
@@ -408,6 +451,24 @@ def envelope_corpus() -> dict[str, Any]:
         ("tool_bad_requested_by", 1, "set", [A, "aelio.tool.requested_by"], {"string": "xyz"}, "aelio.tool.requested_by"),
         ("tool_is_error_unset", 1, "set", [A, "aelio.tool.result.is_error"], {"bool": True}, "aelio.tool.result.is_error"),
         ("tool_http_status", 1, "set", [A, "http.response.status_code"], {"int": 200}, "http.response.status_code"),
+        ("step_name_on_wire_span", 1, "set", [A, "aelio.step.name"], {"string": "x"}, "aelio.step.name"),
+        ("wire_terminal_without_outcome", 1, "set", [A, "aelio.workflow.role"], {"string": "terminal"}, "aelio.workflow"),
+        ("manual_step_without_name", 2, "delete", [A, "aelio.step.name"], None, "aelio.step.name"),
+        ("manual_reconstructed_timing", 2, "set", [A, "aelio.timing.source"], {"string": "reconstructed"}, "aelio.timing.source"),
+        ("workflow_role_on_non_tool", 2, "set", [A, "aelio.workflow.role"], {"string": "step"}, "aelio.workflow.role"),
+        ("unknown_span_kind", 2, "set", [A, "aelio.span.kind"], {"string": "planner"}, "aelio.span.kind"),
+        ("manual_tool_with_wire_field", 3, "set", [A, "aelio.tool.call.message"], {"string": H("c")}, "aelio.tool.call.message"),
+        ("wire_tool_without_call_id", 1, "delete", [A, "aelio.tool.call_id"], None, "aelio.tool.call_id"),
+        ("charge_on_wire_span", 1, "set", [A, "aelio.step.charge_usd"], {"double": 0.01}, "aelio.step.charge_usd"),
+        ("negative_charge", 3, "set", [A, "aelio.step.charge_usd"], {"double": -0.5}, "aelio.step.charge_usd"),
+        ("noncanonical_builtin_calls", 0, "set", [A, "aelio.llm.builtin_tool_calls"], {"string": '{ "web_search": 1 }'}, "aelio.llm.builtin_tool_calls"),
+        ("terminal_without_outcome", 3, "delete", [A, "aelio.workflow.outcome"], None, "aelio.workflow.outcome"),
+        ("outcome_on_non_terminal", 3, "set", [A, "aelio.workflow.role"], {"string": "step"}, "aelio.workflow.outcome"),
+        ("failed_outcome_without_error", 3, "set", [A, "aelio.workflow.outcome"], {"string": "failed"}, "aelio.workflow.outcome"),
+        ("manual_outcome_not_observed", 3, "set", [A, "aelio.workflow.outcome"], {"string": "not_observed"}, "aelio.workflow.outcome"),
+        ("workflow_role_without_name", 3, "delete", [A, "aelio.workflow.name"], None, "aelio.workflow.name"),
+        ("bad_step_parent", 3, "set", [A, "aelio.step.parent"], {"string": "xyz"}, "aelio.step.parent"),
+        ("bad_workflow_outcome", 3, "set", [A, "aelio.workflow.outcome"], {"string": "resolved"}, "aelio.workflow.outcome"),
     ]
     content_mut = [
         ("noncanonical_body", 0, "set", ["body"], {"string": '{"role":"user","parts":[{"type":"text","text":"hello"}]}'}, "body"),
@@ -429,6 +490,9 @@ def envelope_corpus() -> dict[str, Any]:
         ("missing_content_flag", "delete", "aelio.content.capture", None, "aelio.content.capture"),
         ("unknown_resource_attr", "set", "tenant.id", {"string": "t"}, "tenant.id"),
         ("bad_sdk_name", "set", "aelio.sdk.name", {"string": "other"}, "aelio.sdk.name"),
+        ("sampling_rate_above_one", "set", "aelio.sampling.rate", {"double": 1.5}, "aelio.sampling.rate"),
+        ("noncanonical_workflows", "set", "aelio.workflows", {"string": '{ "workflows": [] }'}, "aelio.workflows"),
+        ("gate_flag_not_bool", "set", "aelio.sdk.gate", {"string": "yes"}, "aelio.sdk.gate"),
     ]
     muts = []
     for name, idx, op, path, value, field in span_mut:
